@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Arkride",
+  "version": "0.1.0",
+  "description": "Your local Arkride workspace in a side panel, with agents that can see and control your tabs.",
+  "minimum_chrome_version": "120",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAujJzThrYPZIkewFwkRwjBLz2y23PG+bSPOobsrOcJvt7md9Qlz9aJqW5Rno9QeD0PwN1d5t8HVsrj/W5JbfVt1d3J4aEyXjU9UV4R9QxfCBKbyXW1Qp5IxRGhhccmtt6Aat4V0gpa5sLsksL9Eq1SOLJX1jnF7cznehZ4fxKDiTZ96rgqnq4Mf5R5ylAhqtQzIDDLmQbAWXd2zsV4fURyH1MJPmcGxI8TVSu1JxOuq6pbRTgG20rzhQWqohIv39SdSbkekqLUxMNH4LkBSDTvMBEZNhISzGcTkaHZLRD/2omtvnfswqV8pfV2k8xC4ZDietywpbu4t6P+TlD0smi0wIDAQAB",
+  "icons": { "128": "icon.png" },
+  "action": { "default_title": "Open Arkride", "default_icon": "icon.png" },
+  "background": { "service_worker": "background.js" },
+  "options_page": "index.html",
+  "side_panel": { "default_path": "index.html" },
+  "permissions": ["sidePanel", "debugger", "tabs", "scripting", "storage"],
+  "host_permissions": ["<all_urls>"],
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'"
+  }
+}

@@ -1,0 +1,40 @@
+# Dependencies and output
+node_modules/
+dist/
+release/
+coverage/
+*.tsbuildinfo
+
+# Logs
+logs/
+*.log
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.cer
+*.crt
+*.der
+*.jks
+*.keystore
+
+# Folders that tools drop into the checkout
+NVIDIA Corporation/
+%SystemDrive%/
+
+# OS and editor
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

@@ -1,0 +1,1453 @@
+import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, screen, shell } from 'electron';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { TERMINAL_COMMANDS, type TerminalCommand } from '../shared/commands.ts';
+import type {
+  AdvisorFile,
+  AppSnapshot,
+  Assignment,
+  CommandInfo,
+  ImageAttachment,
+  McpScope,
+  McpServerInput,
+  ModelChoice,
+  ModelList,
+  Project,
+  ProjectFinalized,
+  Push,
+  QueuedMessage,
+  Quota,
+  Settings,
+  UiAnswer,
+  UpdateState,
+  WorkspaceFile,
+  WorkspaceReview,
+} from '../shared/types.ts';
+import { installCommand } from '../shared/types.ts';
+import { readAdvisorFile, saveAdvisorFile, watchdogFiles } from './advisor.ts';
+import { allowNotifications, Background, notify, type Work } from './background.ts';
+import { BrowserBridge, dispatch } from './browserBridge.ts';
+import { adoptDataFolder, dropWebuiModels } from './migrate.ts';
+import { readImage } from './image.ts';
+import { openLocalPath } from './localPath.ts';
+import { clampReportMinutes, clampTokenCheck, clampWorkers } from '../shared/limits.ts';
+import { listMcp, type McpFiles, projectMcpFile, removeMcp, saveMcp, setMcpEnabled, userMcpFile } from './mcp.ts';
+import { adoptLoginPath, findOmp, listCommands, listModels, readQuota } from './omp.ts';
+import { appendLog, createSaver } from './persist.ts';
+import { chooseWork, closeWork, requireReview } from './openItems.ts';
+import { conflictPrompt, type MergeToolArgs } from './prompt.ts';
+import { cleanFallbacks, toggled } from './accountAccess.ts';
+import { selects } from './accountPriority.ts';
+import { finalizedNote, finalizeInTurn, finalizeMerged, reservedBy, Session, type SessionHost, type SessionRecord, startedWork } from './session.ts';
+import { loginCommand, ompCommand, openTerminal, setupState } from './setup.ts';
+import { Store } from './store.ts';
+import { codeChanged, installUpdate, newerBuild, readStamp, rebuild, updateMode } from './update.ts';
+import { forLog, OpenWebUI } from './webui.ts';
+import { type Applied, type Workspace, Workspaces } from './workspace.ts';
+import { type ArchivedProject, findArchived } from './archive.ts';
+
+// Tests point this at a temporary folder so they never touch real sessions.
+app.setPath('userData', process.env.ARKRIDE_DATA || adoptDataFolder(app.getPath('appData')));
+/** The copies isolated sessions work in. */
+const workspaces = new Workspaces(join(app.getPath('userData'), 'workspaces'));
+
+const MAC = process.platform === 'darwin';
+const PAGE = join(__dirname, '../renderer/index.html');
+const MODEL_DATES: Record<string, string> = JSON.parse(readFileSync(join(__dirname, 'model-dates.json'), 'utf8'));
+const QUOTA_EVERY_MS = 60_000;
+/** Coming back to the window reads the quota again when the last read is older than this. */
+const QUOTA_STALE_MS = 10_000;
+/** After an agent finishes, so that what it used has reached the provider's figures. */
+const QUOTA_AFTER_WORK_MS = 3000;
+const UPDATE_EVERY_MS = 30_000;
+/** Read once: a rebuild replaces the file under the running app. */
+const BUILD = readStamp(join(__dirname, '../build.json'));
+const MODE = updateMode(app.isPackaged, process.execPath, process.env);
+let window: BrowserWindow | null = null;
+let background: Background | null = null;
+/** A quit is under way: closing the window no longer hides it. */
+let quitting = false;
+let store: Store;
+let models: Promise<ModelList> | null = null;
+/** Slash commands by project path: they depend on the project's skills and command files. */
+const commandLists = new Map<string, Promise<CommandInfo[]>>();
+const sessions = new Map<string, Session>();
+let quota: Quota = { accounts: [] };
+let quotaRun: Promise<Quota> | null = null;
+/** When the last read ended; 0 before the first one has. */
+let quotaReadAt = 0;
+let quotaTimer: NodeJS.Timeout | undefined;
+let quotaSoon: NodeJS.Timeout | undefined;
+let found = newerBuild(BUILD, MODE);
+/** Source mode: the code changed after the latest build. */
+let stale = false;
+let update: UpdateState | null = null;
+let updating = false;
+/** The update is still only building: nothing has been stopped, and it may fail. */
+let building = false;
+let updateTimer: NodeJS.Timeout | undefined;
+
+function push(message: Push) {
+  browser.push(message);
+  if (window && !window.isDestroyed()) window.webContents.send('push', message);
+}
+
+/** Never two reads at once: asking during one joins it. */
+function refreshQuota(): Promise<Quota> {
+  quotaRun ??= readQuota(host.omp, store.folder)
+    .then(
+      (accounts): Quota => ({ accounts }),
+      (error: Error): Quota => ({ accounts: quota.accounts, error: error.message }),
+    )
+    .then(next => {
+      quotaRun = null;
+      quotaReadAt = Date.now();
+      if (!isDeepStrictEqual(next, quota)) {
+        quota = next;
+        push({ type: 'quota', quota });
+      }
+      return quota;
+    });
+  return quotaRun;
+}
+
+/** For when something changed: a read already under way may hold the figures from before it. */
+function refreshQuotaAgain(): Promise<Quota> {
+  return (quotaRun ?? Promise.resolve()).then(refreshQuota);
+}
+
+function refreshStaleQuota() {
+  if (Date.now() - quotaReadAt > QUOTA_STALE_MS) void refreshQuota();
+}
+
+function work(): Work[] {
+  return [...sessions.values()].filter(entry => entry.hasWork).map(({ record, needsInput }) => ({ title: record.title, needsInput }));
+}
+
+function updateState(): UpdateState {
+  return {
+    available: found !== null || stale,
+    needsRebuild: stale,
+    ...(found && { builtAt: found.builtAt }),
+    busy: work().length > 0,
+    mode: MODE,
+  };
+}
+
+/** Brings the window up; on macOS it may have been closed while the app stayed. */
+function reveal() {
+  if (!window) createWindow();
+  else background?.show();
+}
+
+/** Quit, chosen in the tray or the macOS app menu. */
+async function confirmQuit() {
+  const busy = work().length;
+  if (busy) {
+    reveal(); // A dialog without a window can open behind the others.
+    const { response } = await dialog.showMessageBox(window!, {
+      type: 'question',
+      buttons: ['Stop and quit', 'Keep running'],
+      defaultId: 1,
+      cancelId: 1,
+      message: busy === 1 ? 'A session is still working' : `${busy} sessions are still working`,
+      detail: 'Quitting stops the orchestrator and its workers. You can resume from the saved transcript.',
+    });
+    if (response === 1) return;
+  }
+  app.quit();
+}
+
+function publishUpdate() {
+  const next = updateState();
+  if (isDeepStrictEqual(next, update)) return;
+  update = next;
+  push({ type: 'update', update });
+}
+
+async function checkForUpdate() {
+  const changed = await codeChanged(BUILD, MODE);
+  // A build under way removes the stamp: what the button says stays as it was.
+  if (updating) return;
+  found = newerBuild(BUILD, MODE);
+  stale = changed;
+  publishUpdate();
+}
+
+function snapshot(): AppSnapshot {
+  const { projects, settings } = store.data;
+  return {
+    projects,
+    settings,
+    // False for a key that cannot be read, so that Settings asks for it again.
+    hasWebuiKey: store.webuiKey !== '',
+    webuiKeyUnreadable: store.webuiKeyUnreadable,
+    finalizingProjects: [...finalizingProjects.keys()],
+    sessions: store.data.sessions.map(
+      ({ id, projectId, title, updatedAt, planner, workers, workersOff, approval, isolated, advisor, suggestions, summary, openItems, workspace, finalized, mergedInto, merge }) => {
+        const live = sessions.get(id);
+        return {
+          id,
+          projectId,
+          title,
+          updatedAt,
+          planner,
+          workers,
+          workersOff,
+          approval,
+          isolated,
+          hasCopy: !!workspace,
+          hasChanges: !!workspace && changedCopies.has(id),
+          finalized,
+          mergedInto,
+          finalizing: finalizing.has(id),
+          mergingFiles: merging.has(id),
+          inBatch: !!workspace && !!finalizingProjects.get(projectId)?.has(id),
+          mergeSources: merge?.sources,
+          advisor,
+          suggestions,
+          summary,
+          openItems,
+          status: live?.status ?? 'idle',
+          needsInput: live?.needsInput ?? false,
+          running: !!live && (live.isBusy || live.needsInput),
+        };
+      },
+    ),
+  };
+}
+
+const saver = createSaver(
+  () => store.save(),
+  error => {
+    appendLog(store.folder, forLog(`Could not save: ${error.message}`));
+    void dialog.showMessageBox({
+      type: 'error',
+      message: 'Arkride cannot save its data',
+      detail: `${error.message}\n\nIt keeps trying. Changes made since the last save are lost if it has not succeeded when you quit.`,
+    });
+  },
+);
+
+function changed() {
+  saver.save();
+  push({ type: 'app', app: snapshot() });
+}
+
+function webui(): OpenWebUI | null {
+  const settings = store.data.settings.webui;
+  const key = store.webuiKey;
+  return settings.url && settings.model && key ? new OpenWebUI(settings, key) : null;
+}
+
+const host: SessionHost = {
+  get folder() {
+    return store.folder;
+  },
+  get omp() {
+    return findOmp(store.data.settings.ompPath);
+  },
+  get settings() {
+    return store.data.settings;
+  },
+  get webui() {
+    return webui();
+  },
+  quota: () => refreshQuotaAgain(),
+  push(id, state, agents) {
+    push({ type: 'session', id, state, agents });
+    publishUpdate(); // Work and queued messages show up here.
+    background?.refresh();
+    // A settled session or a finished worker shows up here as an agent that is no longer at work.
+    if (Object.values(agents).some(({ meta }) => meta && meta.status !== 'running' && meta.status !== 'waiting')) {
+      quotaSoon ??= setTimeout(() => {
+        quotaSoon = undefined;
+        refreshQuotaAgain();
+      }, QUOTA_AFTER_WORK_MS);
+    }
+  },
+  browserTool: (args, signal) => browser.tool(args, signal),
+  changed,
+  mcpChanged,
+  mergeTool: (live, args) => mergeTool(live, args),
+  async isolate({ record }) {
+    record.workspace = await workspaces.create(projectOf(record.projectId), record.id);
+    // What was read of an earlier copy says nothing about this one.
+    changedCopies.delete(record.id);
+    store.save();
+    changed();
+  },
+  filesChanged: ({ record }) => void readChanges(record.id),
+  commands(session, commands) {
+    const project = store.data.projects.find(entry => entry.id === session.record.projectId);
+    if (!project) return;
+    commandLists.set(project.path, Promise.resolve(commands));
+    push({ type: 'commands', projectId: project.id, commands });
+  },
+  attention(session, text) {
+    if (window?.isFocused()) return;
+    // Out of sight, the last session to finish is announced once, as all work being finished.
+    if (background?.hidden && session.status !== 'failed' && !work().length) return;
+    notify(session.record.title || 'Arkride', text, () => {
+      reveal();
+      push({ type: 'focus', sessionId: session.record.id });
+    });
+  },
+};
+
+/** The sessions whose copy holds something to finalize, as last read. */
+const changedCopies = new Set<string>();
+/** The copies being read; true when asked again meanwhile. */
+const reading = new Map<string, boolean>();
+
+/** Reads whether the session's copy has something to finalize, for the mark in the session list. */
+async function readChanges(sessionId: string) {
+  if (reading.has(sessionId)) return void reading.set(sessionId, true);
+  do {
+    reading.set(sessionId, false);
+    const record = store.data.sessions.find(entry => entry.id === sessionId);
+    const project = store.data.projects.find(entry => entry.id === record?.projectId);
+    if (!record?.workspace || !project) break;
+    // A copy that cannot be read keeps the mark it had.
+    const has = await workspaces.hasChanges(project, sessionId, record.workspace).catch(() => undefined);
+    if (has !== undefined) markChanges(sessionId, has);
+  } while (reading.get(sessionId));
+  reading.delete(sessionId);
+}
+
+function markChanges(sessionId: string, has: boolean) {
+  if (has === changedCopies.has(sessionId)) return;
+  if (has) changedCopies.add(sessionId);
+  else changedCopies.delete(sessionId);
+  push({ type: 'app', app: snapshot() });
+}
+
+function projectOf(id: string) {
+  const project = store.data.projects.find(entry => entry.id === id);
+  if (!project) throw new Error('This project no longer exists');
+  return project;
+}
+
+function recordOf(sessionId: string) {
+  const record = store.data.sessions.find(entry => entry.id === sessionId);
+  if (!record) throw new Error('This session no longer exists');
+  return record;
+}
+
+/** The folder the session works in: where its relative paths start. */
+function sessionProject(sessionId: string) {
+  const record = recordOf(sessionId);
+  const { path } = projectOf(record.projectId);
+  return record.workspace?.cwd ?? path;
+}
+
+function mcpFiles(projectId: string | null): McpFiles {
+  const project = store.data.projects.find(entry => entry.id === projectId);
+  if (projectId && !project) throw new Error('This project no longer exists');
+  return { user: userMcpFile(), project: project && projectMcpFile(project.path) };
+}
+
+/** MCP servers may offer slash commands, and a running omp has to restart to see the change. */
+function mcpChanged() {
+  commandLists.clear();
+  for (const entry of sessions.values()) entry.reload();
+}
+
+function mcpAfterChange(files: McpFiles) {
+  mcpChanged();
+  return { servers: listMcp(files), effect: "Applies from each session's next message; a session that is still working picks it up once it finishes." };
+}
+
+function session(id: string): Session {
+  let found = sessions.get(id);
+  if (!found) {
+    const record = store.data.sessions.find(entry => entry.id === id);
+    const project = store.data.projects.find(entry => entry.id === record?.projectId);
+    if (!record || !project) throw new Error('This session no longer exists');
+    found = new Session(record, project.path, host);
+    sessions.set(id, found);
+  }
+  return found;
+}
+
+/** A copy that cannot be removed stays on disk; that does not undo what the user asked for. False when it did. */
+function removeWorkspace(project: Project, sessionId: string, workspace?: Workspace) {
+  return workspaces.remove(project, sessionId, workspace).then(
+    () => true,
+    (error: Error) => {
+      appendLog(store.folder, forLog(`Could not remove the copy of session ${sessionId}: ${error.message}`));
+      return false;
+    },
+  );
+}
+
+async function restoreProject(entry: ArchivedProject, path: string, moved: boolean) {
+  const { project, sessions: kept } = entry;
+  // Restored by another window while this one asked.
+  if (!store.data.archived.includes(entry)) return project.id;
+  store.data.archived = store.data.archived.filter(other => other !== entry);
+  project.path = path;
+  store.data.projects.push(project);
+  store.data.sessions.push(...kept);
+  changed();
+  const copies = kept.flatMap(record => record.workspace ?? []);
+  if (moved && copies.length) await workspaces.relink(project, copies).catch((error: Error) => appendLog(store.folder, forLog(`Could not reconnect the copies of ${project.name}: ${error.message}`)));
+  for (const record of kept) if (record.workspace) void readChanges(record.id);
+  return project.id;
+}
+
+/** A new copy for a session not stored yet; none is left when the project went away while it was made. */
+async function isolate(projectId: string, sessionId: string, from?: { sessionId: string; workspace: Workspace }) {
+  const project = projectOf(projectId);
+  const workspace = await workspaces.create(project, sessionId, from);
+  if (store.data.projects.includes(project)) return workspace;
+  await removeWorkspace(project, sessionId, workspace);
+  throw new Error('This project no longer exists');
+}
+
+/** Only idle sessions can be removed. Ask before changing anything. */
+function requireIdle(matches: (entry: { id: string; projectId: string }) => boolean) {
+  if (store.data.sessions.some(entry => matches(entry) && sessions.get(entry.id)?.hasWork)) throw new Error('A session is still working');
+}
+
+/** `projects`: where to find the dropped sessions' projects, one of which may have just left the list. */
+async function dropSessions(matches: (entry: { id: string; projectId: string }) => boolean, projects = store.data.projects) {
+  requireIdle(matches);
+  const dropped = store.data.sessions.filter(matches);
+  store.data.sessions = store.data.sessions.filter(entry => !matches(entry));
+  changed();
+  await Promise.all(
+    dropped.map(async record => {
+      await sessions.get(record.id)?.delete();
+      // Read now: the copy may have been under construction.
+      const { workspace, isolated, projectId } = record;
+      const project = (workspace || isolated) && projects.find(entry => entry.id === projectId);
+      if (project) await removeWorkspace(project, record.id, workspace);
+    }),
+  );
+  for (const { id } of dropped) sessions.delete(id);
+}
+
+/** An isolated session's record, its copy and the project that was copied. */
+interface IsolatedSession {
+  record: SessionRecord;
+  workspace: Workspace;
+  project: Project;
+}
+
+function isolatedSession(sessionId: string): IsolatedSession {
+  const record = recordOf(sessionId);
+  const { workspace } = record;
+  if (!workspace) throw new Error('This session works in the project folder, not in its own copy');
+  return { record, workspace, project: projectOf(record.projectId) };
+}
+
+/** The sessions whose files are being merged. */
+const merging = new Set<string>();
+/** The sessions being finalized, and the projects whose sessions are finalized together. */
+const finalizing = new Set<string>();
+const finalizingProjects = new Map<string, Set<string>>();
+
+/** `sessionId`, refused while its files are being merged: its agents must not start on them. */
+function unmerging(sessionId: string) {
+  if (merging.has(sessionId)) throw new Error("Arkride is merging this session's files. Try again in a moment.");
+  return sessionId;
+}
+
+/** Merges an isolated session's files: not while its agents are changing them, and none may start until it is done. */
+async function merge<T>(sessionId: string, run: (found: IsolatedSession) => Promise<T>) {
+  const found = isolatedSession(unmerging(sessionId));
+  if (sessions.get(sessionId)?.hasWork) throw new Error('This session is still working');
+  merging.add(sessionId);
+  try {
+    push({ type: 'app', app: snapshot() });
+    return await run(found);
+  } finally {
+    merging.delete(sessionId);
+    push({ type: 'app', app: snapshot() });
+    void readChanges(sessionId);
+  }
+}
+
+/**
+ * Deletes the copy of a session whose changes are in the project, once `check` confirms it holds nothing else. The
+ * record lets go of it first: after a crash it must not point at a half-deleted copy, whose missing files would be
+ * applied to the project as deletions.
+ */
+async function removeCopy({ record, project, workspace }: IsolatedSession, check: () => Promise<void>, note: string, markdown?: true) {
+  const { id, merge: plan } = record;
+  // Nothing of the session may hold the copy open or write to it.
+  await sessions.get(id)?.close();
+  await check();
+  const { finalized } = record;
+  record.workspace = undefined;
+  record.merge = undefined;
+  record.finalized = true;
+  try {
+    store.save();
+  } catch (error) {
+    record.finalized = finalized;
+    record.workspace = workspace;
+    record.merge = plan;
+    throw new Error(`The changes were applied to the project, but Arkride could not save, so the copy was kept: ${(error as Error).message}`, { cause: error });
+  }
+  // Queue deletion before unlocking. Workspaces serializes it ahead of any new copy at this path.
+  void removeWorkspace(project, id, workspace).then(removed => {
+    if (!removed && store.data.sessions.includes(record)) session(id).note(`The old copy at ${workspace.folder} is still in use. Arkride will retry cleanup later.`);
+  });
+  if (!store.data.sessions.includes(record)) return;
+  const live = session(id);
+  live.refreshGit();
+  live.note(note, markdown);
+}
+
+const titleOf = ({ title }: SessionRecord) => title || 'New session';
+
+/** The sources of a merge session whose result is in the project: `confirmed` are done, the others keep their copies. */
+function removeMerged(record: SessionRecord, confirmed: string[]) {
+  return finalizeMerged(record.merge!, confirmed, {
+    titleOf: id => {
+      const source = store.data.sessions.find(entry => entry.id === id);
+      return source?.workspace && titleOf(source);
+    },
+    finalize: (id, revision) =>
+      merge(id, async found => {
+        await removeCopy(
+          found,
+          async () => {
+            if (!(await workspaces.holds(found.workspace, revision))) throw new Error('it changed after it was taken');
+          },
+          `Finalized by “${titleOf(record)}”: the merged result is in the project folder.`,
+        );
+        found.record.mergedInto = record.id;
+        changed();
+      }),
+  });
+}
+
+/** The name of the model the session's orchestrator is on, or '' when not known. */
+async function modelName(sessionId: string) {
+  const id = sessions.get(sessionId)?.model;
+  if (!id) return '';
+  const listed = await models?.catch(() => undefined);
+  return listed?.models.find(entry => entry.id === id)?.name ?? id;
+}
+
+/** Files the session's agent has to resolve before the session can be finalized. */
+type Blocking = Exclude<Applied, { status: 'applied' }>;
+
+/** One try at finalizing: merges the copy into the project and removes it, unless files block that. */
+function finalizeStep(sessionId: string, reviewed: string[], revision?: string, confirmed: string[] = []): Promise<Blocking | undefined> {
+  return merge(sessionId, async found => {
+    const { project, workspace, record } = found;
+    requireReview([record], reviewed);
+    if (record.merge) {
+      const sources = record.merge.sources;
+      requireReview(
+        store.data.sessions.filter(entry => sources.includes(entry.id)),
+        reviewed,
+      );
+    }
+    let applied = await workspaces.apply(project, sessionId, workspace, revision);
+    if (applied.status === 'conflicts') {
+      const conflicts = await workspaces.update(project, sessionId, workspace);
+      sessions.get(sessionId)?.refreshGit();
+      if (conflicts.length) return { status: 'conflicts', files: conflicts };
+      applied = await workspaces.apply(project, sessionId, workspace);
+      if (applied.status === 'conflicts') throw new Error(`Nothing was changed: the project keeps changing ${applied.files.join(', ')}. Finalize again.`);
+    }
+    if (applied.status !== 'applied') return applied;
+    // The project folder changed under the sessions that work in it.
+    for (const live of sessions.values()) if (live.record.projectId === project.id && !live.record.workspace) live.refreshGit();
+    // Before the copy goes, which closes the session.
+    const note = found.record.merge ? finalizedNote(await removeMerged(found.record, confirmed), await modelName(sessionId)) : finalizedNote();
+    await removeCopy(
+      found,
+      async () => {
+        const late = await workspaces.changedPaths(sessionId, workspace);
+        if (late.length) throw new Error(`The changes so far were applied to the project, but the copy was written to since: ${late.join(', ')}. It was kept. Finalize again.`);
+      },
+      note,
+      true,
+    );
+  });
+}
+
+/** Has the session's agent resolve what blocks, then tries again, until the session is finalized. */
+async function resolveAndFinalize(sessionId: string, blocking: Blocking, reviewed: string[], confirmed?: string[]) {
+  for (;;) {
+    await session(sessionId).runToEnd(conflictPrompt(blocking.files));
+    const next = await finalizeStep(sessionId, reviewed, undefined, confirmed);
+    if (!next) return;
+    // Conflicts anew come of the project having moved on; markers left over would only be asked about forever.
+    if (next.status === 'unresolved') throw new Error(`Conflict markers are still in ${next.files.join(', ')}.`);
+    blocking = next;
+  }
+}
+
+const notFinalized = (sessionId: string, error: Error) => {
+  if (store.data.sessions.some(entry => entry.id === sessionId)) session(sessionId).report(new Error(`Not finalized: ${error.message}`));
+};
+
+/**
+ * Starts finalizing a session, and resolves once the first try is over. When its agent has files to resolve first,
+ * `done` settles when finalizing really ended; a failure by then is shown in the session.
+ */
+async function startFinalize(sessionId: string, reviewed: string[], revision?: string, confirmed?: string[]): Promise<{ done?: Promise<void> }> {
+  if (finalizing.has(sessionId)) throw new Error('This session is already being finalized');
+  const reserved = reservationOf(sessionId);
+  if (reserved) throw new Error(reserved);
+  finalizing.add(sessionId);
+  changed();
+  const end = () => {
+    finalizing.delete(sessionId);
+    changed();
+  };
+  let blocking: Blocking | undefined;
+  try {
+    blocking = await finalizeStep(sessionId, reviewed, revision, confirmed);
+  } catch (error) {
+    end();
+    throw error;
+  }
+  if (!blocking) {
+    end();
+    return {};
+  }
+  const done = resolveAndFinalize(sessionId, blocking, reviewed, confirmed)
+    .catch((error: Error) => {
+      notFinalized(sessionId, error);
+      throw error;
+    })
+    .finally(end);
+  return { done };
+}
+
+/** Why `sessionId` must not be finalized now, while a merge session works on it. */
+function reservationOf(sessionId: string) {
+  const by = reservedBy(store.data.sessions, sessionId);
+  return by && `“${titleOf(recordOf(sessionId))}” is being merged by “${titleOf(by)}”. Finalize or remove that session first.`;
+}
+
+/** Why a merge session cannot be given this session. */
+function unmergeable(projectId: string, id: string) {
+  const record = store.data.sessions.find(entry => entry.id === id);
+  if (record?.projectId !== projectId || !record.workspace) return 'One of them has no isolated copy any more.';
+  const why = sessions.get(id)?.hasWork
+    ? 'is working'
+    : finalizing.has(id)
+      ? 'is being finalized'
+      : reservedBy(store.data.sessions, id)
+        ? 'is being merged already'
+        : record.merge && 'is a merge session';
+  return why && `“${titleOf(record)}” ${why}.`;
+}
+
+/** Those of `ids` that a merge session can be given, oldest first; it takes two to merge. */
+function mergeable(projectId: string, ids: string[]) {
+  const reasons = new Map(ids.map(id => [id, unmergeable(projectId, id)]));
+  const ready = store.data.sessions.filter(entry => reasons.has(entry.id) && !reasons.get(entry.id)).sort((a, b) => a.updatedAt - b.updatedAt);
+  if (ready.length < 2) throw new Error(['Merging needs at least two sessions.', ...new Set(reasons.values())].filter(Boolean).join(' '));
+  return ready;
+}
+
+/**
+ * Those of `ids` that a merge session has something to take from. A finalized session has a copy again after its next
+ * message, with nothing in it unless that changed files.
+ */
+async function changedSessions(projectId: string, ids: string[]) {
+  const ready = mergeable(projectId, ids);
+  const changed: string[] = [];
+  // A few at a time: each runs git over a whole copy.
+  for (let start = 0; start < ready.length; start += 8) {
+    const found = await Promise.all(
+      // One whose copy cannot be read stays in: the merge session's `list` says what is wrong with it.
+      ready.slice(start, start + 8).map(async ({ id, workspace }) => ((await workspaces.changedPaths(id, workspace!).catch(() => undefined))?.length === 0 ? undefined : id)),
+    );
+    changed.push(...found.filter(id => id !== undefined));
+  }
+  if (changed.length < 2) throw new Error('Merging needs at least two sessions with changes to finalize. Finalize them one by one instead.');
+  return changed;
+}
+
+/** Stores a new session, in its own copy when `isolated`. `admit` runs once the copy is made and says what to send it. */
+async function addSession(
+  projectId: string,
+  { planner, workers, workersOff, approval }: Omit<Assignment, 'isolated'>,
+  isolated: boolean | undefined,
+  images: ImageAttachment[],
+  admit: () => Pick<SessionRecord, 'title' | 'merge'> & { prompt: string },
+) {
+  const id = randomUUID();
+  const project = projectOf(projectId);
+  const workspace = isolated ? await isolate(projectId, id) : undefined;
+  let admitted: ReturnType<typeof admit>;
+  try {
+    admitted = admit();
+  } catch (error) {
+    if (workspace) await removeWorkspace(project, id, workspace);
+    throw error;
+  }
+  const { prompt, ...named } = admitted;
+  store.data.sessions.push({ id, projectId, updatedAt: Date.now(), planner, workers, workersOff, approval, isolated, workspace, assistants: [], ...named });
+  const created = session(id);
+  void created.prompt(prompt, images).catch(error => created.report(error));
+  return id;
+}
+
+/** `list`, `take` and `finish` of a merge session. */
+async function mergeTool({ record }: Session, { action, session: sourceId, merged, title }: MergeToolArgs): Promise<string> {
+  const { id, workspace, merge: plan, projectId } = record;
+  if (!plan || !workspace) throw new Error('This session is not merging any sessions');
+  const name = title?.trim().split('\n', 1)[0]!.slice(0, 80);
+  if (name) {
+    record.title = name;
+    changed();
+  } else if (action === 'finish') {
+    throw new Error('`finish` needs `title`, a short name for what the combined changes do');
+  }
+  const project = projectOf(projectId);
+  const source = (entry: string) => store.data.sessions.find(other => other.id === entry);
+  const busy = (entry: string) => !!sessions.get(entry)?.hasWork || finalizing.has(entry) || merging.has(entry);
+
+  if (action === 'list') {
+    const describe = async (entry: string) => {
+      const found = source(entry);
+      if (!found?.workspace) return { id: entry, title: found && titleOf(found), state: 'gone' };
+      const about = {
+        id: entry,
+        title: titleOf(found),
+        summary: found.summary,
+        openItems: found.openItems?.filter(item => !item.deferred).map(({ kind, text }) => ({ kind, text })),
+        transcript: found.sessionFile,
+      };
+      try {
+        const { revision, files, conflicts, unresolved } = await workspaces.review(project, entry, found.workspace);
+        const taken = plan.taken[entry];
+        const state = busy(entry) ? 'working' : !taken ? 'ready' : taken === revision ? 'taken' : 'changed since taken';
+        return {
+          ...about,
+          state,
+          base: `refs/arkride/${entry}`,
+          tree: revision,
+          files: files.map(({ path, status, added, removed }) => ({ path, status, added, removed })),
+          conflictsWithProject: conflicts,
+          ...(unresolved.length && { conflictMarkersIn: unresolved }),
+        };
+      } catch (error) {
+        return { ...about, error: (error as Error).message };
+      }
+    };
+    const listed = [];
+    // A few at a time: each runs git over a whole copy.
+    for (let start = 0; start < plan.sources.length; start += 8) listed.push(...(await Promise.all(plan.sources.slice(start, start + 8).map(describe))));
+    return JSON.stringify(listed, null, 1);
+  }
+
+  if (action === 'take') {
+    if (!sourceId || !plan.sources.includes(sourceId)) throw new Error('`session` must be the id of one of the listed sessions');
+    if (!source(sourceId)?.workspace) throw new Error('That session is gone or has no copy any more');
+    if (busy(sourceId)) throw new Error('That session is working or being finalized. Try again later.');
+    const previous = plan.taken[sourceId];
+    const { revision, conflicts, changed } = await merge(sourceId, found => workspaces.take(project, { id: sourceId, workspace: found.workspace }, { id, workspace }, previous));
+    plan.taken[sourceId] = revision;
+    store.save();
+    const since = changed.length
+      ? ` Since you last took it, that session changed: ${changed.join(', ')}. The merge does not remove what it has undone since then: compare each with \`git diff ${previous} ${revision} -- ':(top)<path>'\` and take out of your copy what it no longer has.`
+      : '';
+    if (!conflicts.length) return `Merged cleanly into your copy.${since}`;
+    return `Merged into your copy, with conflicts in (paths from the repository root): ${conflicts.join(', ')}. Conflict markers are now in them: above \`=======\` is your copy, below it the session's. Resolve them keeping the intent of both, before taking another session. A file without markers was not combined (binary, or deleted on one side) and holds one side whole; the session's version is \`git show ${revision}:<path>\`.${since}`;
+  }
+
+  if (action !== 'finish') throw new Error(`Unknown action ${String(action)}`);
+  // Before anything is awaited: the user may step in during the checks.
+  const interruptions = session(id).interruptions;
+  if (finalizing.has(id)) throw new Error('Arkride is already finalizing this session');
+  if (!Array.isArray(merged)) throw new Error('`finish` needs `merged`, the ids of the sessions whose work is in your copy');
+  if (!merged.length && Object.keys(plan.taken).length) {
+    throw new Error('`merged` is empty, but you took sessions: list those whose work is in your copy, because the others keep theirs. If the result is not good, do not call `finish`.');
+  }
+  for (const entry of merged) {
+    const revision = plan.taken[entry];
+    if (!revision) throw new Error(`${entry} was not taken`);
+    const found = source(entry)?.workspace;
+    if (found && !(await workspaces.holds(found, revision))) throw new Error(`${entry} changed since it was taken. Take it again.`);
+  }
+  const { unresolved } = await workspaces.review(project, id, workspace);
+  if (unresolved.length) throw new Error(`Resolve the conflict markers in ${unresolved.join(', ')} first.`);
+  const failed = (error: Error) => notFinalized(id, error);
+  // Not awaited: this answer is part of the run being waited for.
+  void session(id)
+    .confirmMerge(merged, interruptions)
+    ?.then(async confirmed => {
+      // A failure once its agent is at work is shown by then.
+      const { done } = await startFinalize(id, plan.reviewed ?? [], undefined, confirmed);
+      done?.catch(() => {});
+    })
+    .catch(failed);
+  return 'Arkride finalizes once this run has ended. A user message before then cancels this: handle it, then call `finish` again. Otherwise end now, with your final reply.';
+}
+
+/** The project's other isolated sessions that changed some of `files`, asked 8 at a time. */
+async function overlapsWith({ id, projectId, merge: plan }: SessionRecord, files: WorkspaceFile[]) {
+  const overlaps: WorkspaceReview['overlaps'] = [];
+  if (!files.length) return overlaps;
+  const own = new Set(files.map(file => file.path));
+  const others = store.data.sessions.filter(entry => entry.projectId === projectId && entry.id !== id && entry.workspace && !plan?.sources.includes(entry.id));
+  for (let start = 0; start < others.length; start += 8) {
+    const found = await Promise.all(
+      others.slice(start, start + 8).map(async ({ id: sessionId, title, workspace }) => {
+        // One whose copy cannot be read must not hide the review.
+        const paths = await workspaces.changedPaths(sessionId, workspace!).catch(() => []);
+        return { sessionId, title, files: paths.filter(path => own.has(path)) };
+      }),
+    );
+    overlaps.push(...found.filter(entry => entry.files.length));
+  }
+  return overlaps;
+}
+
+const handlers = {
+  snapshot,
+  quota: () => (quotaReadAt ? Promise.resolve(quota) : refreshQuota()),
+  updateState,
+  /** Quits into the newer build, building it first if the code changed; rejects, with the app still running, when that cannot be done. */
+  async applyUpdate() {
+    if (updating) return;
+    updating = true;
+    // What the user agreed to stop.
+    const agreed = new Set([...sessions.values()].filter(entry => entry.hasWork));
+    try {
+      let target = newerBuild(BUILD, MODE);
+      if (await codeChanged(BUILD, MODE)) {
+        building = true;
+        await rebuild(BUILD!.repo!);
+        building = false;
+        target = BUILD;
+      }
+      if (!target) throw new Error('There is no newer build to switch to');
+      if (startedWork(sessions.values(), agreed).length) throw new Error('Work started while the update was built, so it was not installed. Click Update again to switch anyway.');
+      await installUpdate(
+        target,
+        MODE,
+        () => Promise.all([...sessions.values()].map(entry => entry.stop())),
+        () => app.relaunch(),
+      );
+    } catch (error) {
+      updating = building = false;
+      void checkForUpdate();
+      throw error;
+    }
+    if (store.data.settings.updateExtension) {
+      store.data.browserHandover = browser.handOver();
+      // Now: the installer may end this app before it has quit.
+      store.save();
+    }
+    app.quit();
+  },
+  mcpList: (projectId: string | null) => ({ servers: listMcp(mcpFiles(projectId)) }),
+  mcpSave(projectId: string | null, server: McpServerInput) {
+    const files = mcpFiles(projectId);
+    saveMcp(files, server);
+    return mcpAfterChange(files);
+  },
+  mcpRemove(projectId: string | null, scope: McpScope, name: string) {
+    const files = mcpFiles(projectId);
+    removeMcp(files, scope, name);
+    return mcpAfterChange(files);
+  },
+  mcpSetEnabled(projectId: string | null, scope: McpScope, name: string, enabled: boolean) {
+    const files = mcpFiles(projectId);
+    setMcpEnabled(files, scope, name, enabled);
+    return mcpAfterChange(files);
+  },
+  readImage(sessionId: string, path: string) {
+    const record = recordOf(sessionId);
+    const { path: project } = projectOf(record.projectId);
+    const roots = [join(store.folder, 'sessions', sessionId), tmpdir()];
+    // An agent in a copy may still point at a picture in the project folder.
+    if (record.workspace) roots.push(project);
+    return readImage(path, record.workspace?.cwd ?? project, roots);
+  },
+  async openLocalPath(sessionId: string, href: string): Promise<void> {
+    await openLocalPath(href, sessionProject(sessionId), tmpdir(), shell);
+  },
+  models(refresh: boolean) {
+    if (refresh) models = null;
+    models ??= listModels(host.omp, store.folder, MODEL_DATES).catch(error => {
+      models = null;
+      throw error;
+    });
+    return models;
+  },
+  commands(projectId: string) {
+    const project = projectOf(projectId);
+    let list = commandLists.get(project.path);
+    if (!list) {
+      list = listCommands(host.omp, project.path).catch(error => {
+        commandLists.delete(project.path);
+        throw error;
+      });
+      commandLists.set(project.path, list);
+    }
+    return list;
+  },
+  async addProject() {
+    reveal();
+    const picked = await dialog.showOpenDialog(window!, { title: 'Add a project folder', properties: ['openDirectory'] });
+    const path = picked.filePaths[0];
+    if (!path) return null;
+    const known = store.data.projects.find(project => project.path === path);
+    if (known) return known.id;
+    const found = findArchived(store.data.archived, path);
+    if (found) {
+      // The same name elsewhere may be another project altogether.
+      const count = found.entry.sessions.length;
+      const choice = found.moved
+        ? (
+            await dialog.showMessageBox(window!, {
+              type: 'question',
+              message: `Restore the archived project “${found.entry.project.name}”?`,
+              detail: `It was at ${found.entry.project.path}. Its ${count} ${count === 1 ? 'session' : 'sessions'} would now work in ${path}.`,
+              buttons: ['Restore', 'Add as new', 'Cancel'],
+              cancelId: 2,
+              noLink: true,
+            })
+          ).response
+        : 0;
+      if (choice === 2) return null;
+      if (choice === 0) return restoreProject(found.entry, path, found.moved);
+    }
+    const id = randomUUID();
+    store.data.projects.push({ id, name: basename(path) || path, path });
+    changed();
+    return id;
+  },
+  /** Takes the project and its sessions out of the list, keeping all of them, copies included, to be restored. */
+  async archiveProject(id: string) {
+    const project = projectOf(id);
+    const kept = store.data.sessions.filter(entry => entry.projectId === id);
+    if (finalizingProjects.has(id) || kept.some(entry => finalizing.has(entry.id) || merging.has(entry.id))) {
+      throw new Error(`${project.name} is being finalized. Archive it once that is done.`);
+    }
+    store.data.projects = store.data.projects.filter(entry => entry !== project);
+    store.data.sessions = store.data.sessions.filter(entry => entry.projectId !== id);
+    store.data.archived.push({ project, sessions: kept });
+    // Let go of at once: a restore must start them anew.
+    const live = kept.flatMap(({ id }) => sessions.get(id) ?? []);
+    for (const { id } of kept) sessions.delete(id);
+    changed();
+    await Promise.all(live.map(entry => entry.delete()));
+  },
+  /** Forgets the project and its sessions; the folder and omp's transcripts stay on disk. */
+  async removeProject(id: string) {
+    const { projects } = store.data;
+    const project = projects.find(entry => entry.id === id);
+    requireIdle(entry => entry.projectId === id);
+    store.data.projects = projects.filter(entry => entry !== project);
+    await dropSessions(entry => entry.projectId === id, projects);
+    if (project) await workspaces.forget(project).catch((error: Error) => appendLog(store.folder, forLog(`Could not delete the copies of ${project.name}: ${error.message}`)));
+  },
+  async openProject(id: string) {
+    const project = store.data.projects.find(entry => entry.id === id);
+    if (project) await shell.openPath(project.path);
+  },
+  async createSession(projectId: string, assignment: Assignment, prompt: string, images: ImageAttachment[]) {
+    const choice = dropWebuiModels({ ...assignment });
+    return addSession(projectId, choice, choice.isolated, images, () => {
+      const { planner, workers, workersOff, approval } = choice;
+      // Where this one works is for it alone; the default is set in Settings.
+      store.data.settings.defaults = { planner, workers, workersOff, approval, isolated: store.data.settings.defaults.isolated };
+      return { title: '', prompt };
+    });
+  },
+  async mergeSession(projectId: string, sessionIds: string[], reviewed: string[] = []) {
+    projectOf(projectId);
+    requireReview(mergeable(projectId, sessionIds), reviewed);
+    if (finalizingProjects.has(projectId)) throw new Error("This project's sessions are already being finalized");
+    // Until the session is stored, this is what keeps a second run off its sources.
+    finalizingProjects.set(projectId, new Set(sessionIds));
+    changed();
+    try {
+      const chosen = await changedSessions(projectId, sessionIds);
+      finalizingProjects.set(projectId, new Set(chosen));
+      const { defaults, mergeModel } = store.data.settings;
+      const assignment = dropWebuiModels({ ...defaults, planner: mergeModel?.model ? mergeModel : defaults.planner });
+      return await addSession(projectId, assignment, true, [], () => {
+        const admitted = mergeable(projectId, chosen);
+        requireReview(admitted, reviewed);
+        const prompt = `Combine the work of these sessions and finalize them together:\n${admitted.map(entry => `- ${titleOf(entry)}`).join('\n')}`;
+        return { title: `Merge ${admitted.length} sessions`, merge: { sources: admitted.map(entry => entry.id), taken: {}, reviewed }, prompt };
+      });
+    } finally {
+      finalizingProjects.delete(projectId);
+      changed();
+    }
+  },
+  removeSession: (id: string) => dropSessions(entry => entry.id === id),
+  async forkSession(sessionId: string) {
+    const source = session(unmerging(sessionId));
+    const record = await source.fork();
+    const { workspace } = source.record;
+    if (workspace) record.workspace = await isolate(record.projectId, record.id, { sessionId, workspace });
+    store.data.sessions.push(record);
+    changed();
+    void readChanges(record.id);
+    return record.id;
+  },
+  async workspaceReview(sessionId: string): Promise<WorkspaceReview> {
+    const { record, project, workspace } = isolatedSession(sessionId);
+    const review = await workspaces.review(project, sessionId, workspace);
+    // Also what was edited by hand.
+    markChanges(sessionId, review.files.length > 0);
+    return { ...review, overlaps: await overlapsWith(record, review.files) };
+  },
+  async workspaceDiff(sessionId: string, path: string) {
+    const { project, workspace } = isolatedSession(sessionId);
+    return workspaces.diff(project, sessionId, workspace, path);
+  },
+  /** Merges the reviewed state into the project and deletes the copy; `resolving` while the agent has to help first. */
+  async workspaceFinalize(sessionId: string, revision: string, reviewed: string[] = []): Promise<'finalized' | 'resolving'> {
+    const { done } = await startFinalize(sessionId, reviewed, revision);
+    if (!done) return 'finalized';
+    done.catch(() => {}); // Shown in the session.
+    return 'resolving';
+  },
+  /** Finalizes the listed sessions of a project one after another: the ones the user was shown, and no others. */
+  async projectFinalize(projectId: string, sessionIds: string[], reviewed: string[] = []): Promise<ProjectFinalized> {
+    const project = projectOf(projectId);
+    const entries = store.data.sessions.filter(entry => entry.projectId === projectId && sessionIds.includes(entry.id));
+    requireReview(entries, reviewed);
+    if (finalizingProjects.has(projectId)) throw new Error("This project's sessions are already being finalized");
+    finalizingProjects.set(projectId, new Set(sessionIds));
+    changed();
+    try {
+      return await finalizeInTurn(entries, {
+        blocked: id => {
+          const record = store.data.sessions.find(entry => entry.id === id);
+          if (!record) return 'it was removed';
+          if (finalizing.has(id)) return 'it is already being finalized';
+          if (!record.workspace) return 'it has no isolated copy';
+          const by = reservedBy(store.data.sessions, id);
+          if (by) return `it is being merged by “${titleOf(by)}”`;
+          if (sessions.get(id)?.hasWork) return 'it is working';
+        },
+        finalize: async id => {
+          const { done } = await startFinalize(id, reviewed).catch((error: Error) => {
+            notFinalized(id, error);
+            throw error;
+          });
+          await done;
+        },
+        stopped: () => !store.data.projects.includes(project),
+      });
+    } finally {
+      finalizingProjects.delete(projectId);
+      changed();
+    }
+  },
+  async workspaceUpdate(sessionId: string) {
+    if (finalizing.has(sessionId)) throw new Error('This session is being finalized');
+    // The copy is about to change under any run: what one confirmed no longer holds.
+    sessions.get(sessionId)?.takeOver();
+    const conflicts = await merge(sessionId, ({ project, workspace }) => workspaces.update(project, sessionId, workspace));
+    sessions.get(sessionId)?.refreshGit();
+    if (conflicts.length) {
+      const live = session(sessionId);
+      void live.prompt(conflictPrompt(conflicts)).catch(error => live.report(error));
+    }
+    return conflicts;
+  },
+  setAdvisor: (sessionId: string, on: boolean) => session(sessionId).setAdvisor(on),
+  async advisorRead(projectId: string) {
+    const files = await watchdogFiles(projectOf(projectId).path);
+    return { project: readAdvisorFile('project', files.project), user: readAdvisorFile('user', files.user) };
+  },
+  async advisorSave(projectId: string, file: Pick<AdvisorFile, 'scope' | 'instructions' | 'advisors'>) {
+    const files = await watchdogFiles(projectOf(projectId).path);
+    const saved = saveAdvisorFile(files[file.scope], file);
+    for (const entry of sessions.values()) if (file.scope === 'user' || entry.record.projectId === projectId) entry.advisorChanged();
+    return saved;
+  },
+  /** Interactive omp in a terminal window. Only the listed commands: the page cannot have anything else run. */
+  openOmp(projectId: string, command: TerminalCommand) {
+    if (!TERMINAL_COMMANDS.includes(command)) throw new Error(`omp has no command /${command} for a terminal`);
+    const { script, closeOnExit } = ompCommand(host.omp, command, projectOf(projectId).path, store.folder);
+    openTerminal(
+      script,
+      () => {
+        // Anything omp is set up with may have changed.
+        models = null;
+        mcpChanged();
+        refreshQuotaAgain();
+        push({ type: 'ompChanged' });
+      },
+      closeOnExit,
+    );
+  },
+  quit: () => void confirmQuit(),
+  openSession: (id: string) => session(id).snapshot(),
+  chooseItem(id: string, target: string | { source: string; text: string }, action: 'todo' | 'now') {
+    const item = chooseWork(recordOf(unmerging(id)), target, action);
+    changed();
+    if (action === 'now') return handlers.prompt(id, `Resume and verify this task. Report it by its existing id:\n- ${item.id}: ${item.text}`, [], false);
+  },
+  closeItem(id: string, version: string, resolved: boolean) {
+    const record = recordOf(unmerging(id));
+    const item = record.openItems?.find(entry => entry.version === version);
+    if (!item) throw new Error('The open item changed. Review it again.');
+    closeWork(record, item.id);
+    changed();
+    session(id).note(`${resolved ? 'Marked resolved' : 'Dismissed'} by you: ${item.text}`);
+  },
+  prompt: (id: string, text: string, images: ImageAttachment[], queue: boolean) => {
+    const live = session(unmerging(id));
+    live.takeOver(text);
+    return live.prompt(text, images, queue);
+  },
+  unqueue: (id: string, workerId: string | null, message: QueuedMessage) => session(id).unqueue(workerId, message),
+  abort: (id: string) => session(id).abort(),
+  answer: (id: string, requestId: string, answer: UiAnswer) => session(id).answer(requestId, answer),
+  assign: (id: string, planner: ModelChoice, workers: ModelChoice[], workersOff?: boolean) => session(id).assign(planner, workers, workersOff),
+  messageWorker: (id: string, workerId: string, text: string, images: ImageAttachment[], queue: boolean) => {
+    const live = session(unmerging(id));
+    live.takeOver();
+    return live.messageWorker(workerId, text, images, queue);
+  },
+  stopWorker: (id: string, workerId: string) => session(id).stopWorker(workerId),
+  removeWorker: (id: string, workerId: string) => session(id).removeWorker(workerId),
+  decide: (id: string, workerId: string, callId: string, approve: boolean) => session(id).decide(workerId, callId, approve),
+  switchWorkerModel: async (id: string, workerId: string, model: string) => {
+    const { models } = await handlers.models(true);
+    const accounts = await handlers.quota();
+    // Checked after the reads: a merge may have begun during them.
+    return session(unmerging(id)).switchWorkerModel(workerId, model, models, accounts);
+  },
+  /** Ranks the account first among its provider's, from each session's next turn on; `null` leaves the choice to omp again. */
+  async preferAccount(provider: string, accountId: string | null) {
+    let identity;
+    if (accountId !== null) {
+      const { accounts } = await handlers.quota();
+      identity = accounts.find(account => account.provider === provider && account.id === accountId)?.identity;
+      if (!identity) throw new Error('This account cannot be preferred: omp no longer lists it, or does not tell it apart from another one');
+    }
+    const preferred = { ...store.data.settings.preferredAccounts };
+    if (identity) preferred[provider] = identity;
+    else delete preferred[provider];
+    store.data.settings = { ...store.data.settings, preferredAccounts: preferred };
+    // omp is given the policies when it starts.
+    for (const entry of sessions.values()) entry.reload();
+    changed();
+  },
+  /** Keeps Arkride's sessions off the account, or lets them use it again. omp stays signed in to it. */
+  async setAccountEnabled(provider: string, accountId: string, enabled: boolean) {
+    const off = store.data.settings.disabledAccounts?.[provider] ?? [];
+    // An account omp no longer lists is turned back on by its key.
+    let key = enabled && off.includes(accountId) ? accountId : undefined;
+    if (!key) {
+      const { accounts } = await handlers.quota();
+      key = accounts.find(account => account.provider === provider && account.id === accountId)?.key;
+      if (!key) throw new Error('This account cannot be turned off or on: omp no longer lists it, or does not tell it apart from another one');
+    }
+    const preferred = { ...store.data.settings.preferredAccounts };
+    if (!enabled && preferred[provider]) {
+      const { accounts } = await handlers.quota();
+      if (accounts.some(account => account.provider === provider && account.key === key && account.identity && selects(preferred[provider]!, account.identity))) delete preferred[provider];
+    }
+    store.data.settings = { ...store.data.settings, preferredAccounts: preferred, disabledAccounts: toggled(store.data.settings.disabledAccounts, provider, key, enabled) };
+    // The restriction is set up when omp starts.
+    for (const entry of sessions.values()) entry.reload();
+    changed();
+  },
+  /** An empty key keeps the saved one. */
+  async saveSettings(settings: Settings, webuiKey: string) {
+    const otherOmp = settings.ompPath !== store.data.settings.ompPath;
+    const hadAssistant = webui() !== null;
+    if (otherOmp) {
+      commandLists.clear();
+      models = null;
+    }
+    dropWebuiModels(settings.defaults);
+    // Only `preferAccount` and `setAccountEnabled` change these; the page may send settings it read before.
+    const { preferredAccounts, disabledAccounts, fallbackModels = [], progressReportMinutes: reportedEvery } = store.data.settings;
+    const fallbacks = cleanFallbacks(settings.fallbackModels);
+    const workerTokenCheck = clampTokenCheck(settings.workerTokenCheck);
+    const progressReportMinutes = clampReportMinutes(settings.progressReportMinutes);
+    const showProgressBars = settings.showProgressBars !== false;
+    const desktopNotifications = settings.desktopNotifications !== false;
+    const updateExtension = settings.updateExtension !== false;
+    const maxWorkers = clampWorkers(settings.maxWorkers);
+    const otherLimit = maxWorkers !== store.data.settings.maxWorkers;
+    store.data.settings = {
+      ...settings,
+      maxWorkers,
+      workerTokenCheck,
+      progressReportMinutes,
+      showProgressBars,
+      desktopNotifications,
+      updateExtension,
+      preferredAccounts,
+      disabledAccounts,
+      fallbackModels: fallbacks,
+    };
+    if (webuiKey) await store.setWebuiKey(webuiKey);
+    // The tool is registered, and the orchestrator told its worker limit, when omp starts.
+    if ((webui() !== null) !== hadAssistant || otherLimit || !isDeepStrictEqual(fallbacks, fallbackModels)) for (const entry of sessions.values()) entry.reload();
+    if (progressReportMinutes !== reportedEvery) for (const entry of sessions.values()) entry.timeReports();
+    changed();
+    if (otherOmp) refreshQuotaAgain();
+  },
+  async webuiCatalog(settings: Settings['webui'], webuiKey: string) {
+    try {
+      return await new OpenWebUI(settings, webuiKey || store.webuiKey).catalog();
+    } catch (error) {
+      appendLog(store.folder, forLog((error as Error).message));
+      throw error;
+    }
+  },
+  /** `refresh` asks omp again instead of reusing the list read before. */
+  setup: (refresh: boolean) => setupState(host.omp, async () => (await handlers.models(refresh)).models),
+  // The two terminal commands are fixed here: the page cannot have anything else run.
+  installOmp() {
+    // A saved path that leads nowhere would hide what is about to be installed.
+    if (store.data.settings.ompPath && !existsSync(store.data.settings.ompPath)) {
+      store.data.settings.ompPath = '';
+      changed();
+    }
+    openTerminal(installCommand(MAC), () => push({ type: 'recheck' }));
+  },
+  signIn() {
+    openTerminal(loginCommand(host.omp), () => push({ type: 'recheck' }));
+  },
+  async pickOmp() {
+    reveal();
+    // The usual macOS install folders are hidden ones.
+    const picked = await dialog.showOpenDialog(
+      window!,
+      MAC ? { title: 'Find omp', properties: ['openFile', 'showHiddenFiles'] } : { title: 'Find omp.exe', properties: ['openFile'], filters: [{ name: 'omp', extensions: ['exe'] }] },
+    );
+    const path = picked.filePaths[0];
+    if (path) await handlers.saveSettings({ ...store.data.settings, ompPath: path }, '');
+  },
+  openLink(url: string) {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+  },
+};
+
+export type Handlers = typeof handlers;
+
+const browser = new BrowserBridge((method, args) => dispatch(handlers, method, args), refreshStaleQuota);
+
+function trustDesktop(event: Electron.IpcMainInvokeEvent) {
+  if (event.sender !== window?.webContents || event.senderFrame?.url.split(/[?#]/)[0] !== pathToFileURL(PAGE).href) throw new Error('Unknown sender');
+}
+
+ipcMain.handle('call', (event, method: string, args: unknown[]) => {
+  trustDesktop(event);
+  return dispatch(handlers, method, args);
+});
+
+ipcMain.handle('browserAccess', (event, action: string) => {
+  trustDesktop(event);
+  if (action === 'pair' && !quitting) return browser.pair();
+  if (action === 'stop') browser.stop();
+  else if (action !== 'status') throw new Error('Browser access unavailable');
+  return browser.status();
+});
+
+// Not one of the handlers, so the paired browser cannot call it.
+ipcMain.handle('screenshot', async event => {
+  trustDesktop(event);
+  const shot = window!;
+  // Hidden while full screen, a macOS window leaves a black screen behind.
+  if (!(MAC && shot.isFullScreen())) shot.hide();
+  try {
+    // Long enough for the window to leave the screen.
+    await delay(250);
+    const display = screen.getDisplayMatching(shot.getBounds());
+    const { width, height } = display.size;
+    const sources = await desktopCapturer
+      .getSources({ types: ['screen'], thumbnailSize: { width: Math.round(width * display.scaleFactor), height: Math.round(height * display.scaleFactor) } })
+      // macOS refuses outright without the permission to record the screen.
+      .catch(() => []);
+    const picture = (sources.find(source => source.display_id === String(display.id)) ?? sources[0])?.thumbnail;
+    if (!picture || picture.isEmpty()) {
+      throw new Error(`The screen could not be captured.${MAC ? ' Allow Arkride under System Settings → Privacy & Security → Screen Recording, then restart it.' : ''}`);
+    }
+    let bytes = picture.toPNG();
+    let mimeType = 'image/png';
+    if (bytes.length > 20 * 1024 * 1024) {
+      bytes = picture.toJPEG(90);
+      mimeType = 'image/jpeg';
+    }
+    return { mimeType, data: bytes.toString('base64') };
+  } finally {
+    if (!shot.isDestroyed()) {
+      shot.show();
+      shot.focus();
+    }
+  }
+});
+
+function createWindow() {
+  window = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 860,
+    minHeight: 560,
+    show: false,
+    backgroundColor: '#080808',
+    titleBarStyle: 'hidden',
+    // Either way the page learns where the system's buttons are, as `env(titlebar-area-*)`.
+    titleBarOverlay: MAC ? { height: 40 } : { color: '#00000000', symbolColor: '#ff7a1a', height: 40 },
+    // Centred in the 40px title bar.
+    ...(MAC && { trafficLightPosition: { x: 14, y: 13 } }),
+    // A packaged app takes the icon of its exe.
+    ...(!app.isPackaged && !MAC && { icon: join(__dirname, '../../build/icon.ico') }),
+    webPreferences: { preload: join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true },
+  });
+  // macOS has one menu for the whole app, set at start.
+  if (!MAC) window.setMenu(null);
+  window.on('closed', () => (window = null));
+  window.once('ready-to-show', () => window?.show());
+  window.on('focus', refreshStaleQuota);
+  window.on('show', refreshStaleQuota);
+  window.on('focus', checkForUpdate);
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    handlers.openLink(url);
+    return { action: 'deny' };
+  });
+  window.webContents.on('will-navigate', event => event.preventDefault());
+  background = new Background(window, work, () => void confirmQuit());
+  window.on('close', event => {
+    // An update asked first, in the window.
+    if (quitting || (updating && !building) || !work().length) return;
+    event.preventDefault();
+    // Hidden while full screen, a macOS window leaves a black screen behind.
+    if (MAC && window!.isFullScreen()) {
+      window!.once('leave-full-screen', () => background!.hide());
+      window!.setFullScreen(false);
+    } else background!.hide();
+    // Unsaid while notifications are off, so that it is still said once they are on.
+    if (store.data.toldAboutTray || !store.data.settings.desktopNotifications) return;
+    store.data.toldAboutTray = true;
+    saver.save();
+    const icon = MAC ? 'menu bar' : 'tray';
+    notify('Arkride is still running', `Work goes on in the background. Open or quit Arkride from its ${icon} icon.`, reveal);
+  });
+  // Windows is shutting down or signing out: end omp now rather than leave it to be killed.
+  window.on('session-end', () => app.quit());
+  void window.loadFile(PAGE);
+}
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  // Before anything starts omp, git or a terminal.
+  if (MAC) adoptLoginPath();
+  app.setAppUserModelId('dev.zerom.arkride');
+  app.on('second-instance', reveal);
+  // The interface is black in every Windows theme; native dialogs and menus follow it.
+  nativeTheme.themeSource = 'dark';
+  void app.whenReady().then(() => {
+    try {
+      store = new Store(app.getPath('userData'));
+      allowNotifications(() => store.data.settings.desktopNotifications);
+    } catch (error) {
+      // Not damage, which `Store` deals with: the file could not be read or moved. Nothing is written over it.
+      dialog.showErrorBox('Arkride cannot read its saved data', (error as Error).message);
+      app.quit();
+      return;
+    }
+    const { browserHandover } = store.data;
+    if (browserHandover) {
+      delete store.data.browserHandover;
+      saver.save();
+      browser.restore(browserHandover).catch(error => appendLog(store.folder, `The browser panels could not be reconnected after the update: ${(error as Error).message}`));
+    }
+    // What a deletion that failed, or a crash during one, left on disk. Queued ahead of any new copy.
+    for (const { id, projectId, isolated, workspace } of store.data.sessions) {
+      const project = isolated && !workspace && existsSync(workspaces.folderOf(id)) && store.data.projects.find(entry => entry.id === projectId);
+      if (project) void removeWorkspace(project, id);
+    }
+    // One at a time: each runs git over a whole copy.
+    void (async () => {
+      for (const { id, workspace } of store.data.sessions) if (workspace) await readChanges(id);
+    })();
+    if (MAC) {
+      // Without an Edit menu macOS has no copy or paste shortcuts.
+      Menu.setApplicationMenu(
+        Menu.buildFromTemplate([
+          {
+            label: app.name,
+            submenu: [
+              { role: 'about' },
+              { type: 'separator' },
+              { role: 'hide' },
+              { role: 'hideOthers' },
+              { role: 'unhide' },
+              { type: 'separator' },
+              { label: `Quit ${app.name}`, accelerator: 'Command+Q', click: () => void confirmQuit() },
+            ],
+          },
+          { role: 'fileMenu' },
+          { role: 'editMenu' },
+          { role: 'windowMenu' },
+        ]),
+      );
+      if (!app.isPackaged) app.dock?.setIcon(join(__dirname, '../../build/icon.png'));
+      app.on('activate', reveal);
+    }
+    createWindow();
+    // Not waited for: the system may ask the user to unlock its keychain first.
+    void store.readWebuiKey().then(() => {
+      if (!store.data.webuiKey) return;
+      // A session started meanwhile has no assistant yet.
+      if (webui()) for (const entry of sessions.values()) entry.reload();
+      changed();
+    });
+    const { damaged } = store;
+    if (damaged) {
+      window!.once('ready-to-show', () => {
+        void dialog.showMessageBox(window!, {
+          type: 'warning',
+          message: 'Arkride could not read its saved data, so it starts empty',
+          detail: `The damaged file was kept as:\n${damaged}`,
+        });
+      });
+    }
+    void refreshQuota();
+    quotaTimer = setInterval(() => {
+      if (browser.connected || (window && !window.isDestroyed() && window.isVisible() && !window.isMinimized())) void refreshQuota();
+    }, QUOTA_EVERY_MS);
+    updateTimer = setInterval(checkForUpdate, UPDATE_EVERY_MS);
+    void checkForUpdate();
+  });
+  app.on('will-quit', () => {
+    saver.flush();
+    clearInterval(updateTimer);
+    clearInterval(quotaTimer);
+    clearTimeout(quotaSoon);
+  });
+
+  let stopped = false;
+  // A macOS app stays in the Dock until it is quit.
+  app.on('window-all-closed', () => {
+    if (!MAC) app.quit();
+  });
+  app.on('before-quit', event => {
+    quitting = true;
+    browser.stop();
+    background?.dispose(); // Stopping below is not work finishing.
+    if (stopped || sessions.size === 0) return;
+    event.preventDefault();
+    void Promise.all([...sessions.values()].map(entry => entry.stop())).finally(() => {
+      stopped = true;
+      app.quit();
+    });
+  });
+}
