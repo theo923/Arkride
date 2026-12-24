@@ -1,0 +1,105 @@
+# Arkride guide
+
+## Orchestrator and workers
+
+- **Any provider, chosen per role.** Pick a model and thinking level for the orchestrator and a set of models for the workers, across any providers omp is signed in to. You can also move a single worker to another model, including a stopped one. Each provider’s newest models appear first. Dates come from the [Models.dev](https://models.dev/) snapshot bundled with Arkride, not a live lookup. Prices are omp’s base input and output rates in USD per million tokens. Hover over a price for the per-token rates.
+- **Running out of usage is handled.** Set a preferred account per provider, switch accounts off, and name fallback models. When the orchestrator is refused for usage, no model has any left and the reset time is known, Arkride waits and resumes its work by itself.
+- **Delegation has a ceiling.** The orchestrator can start at most five new workers per message from you, reviewers included. You also choose how many may be at work at the same time: Auto (the orchestrator uses 1 to 3) or 1 to 5, and 1 by default. You can turn workers off for a session and have one agent do everything.
+- **Long tasks check in.** By default, each time a worker's task uses another 300,000 tokens, it is asked to finish the smallest version that passes its acceptance check or to report why it needs more. The message is visible in its pane, and it stops nothing. omp's own per-subagent request budget still applies underneath.
+- **The orchestrator is kept off direct edits by default.** Its direct edit tools (`edit`, `ast_edit`) and code evaluation (`eval`) are removed. File writing and the shell remain, so keeping project changes in workers beyond that relies on its instructions.
+
+The orchestrator states the goal, designs the change and briefs one worker by default, more when the parts are independent and your worker limit allows. When they report back, it is instructed to compare the diffs with the goal and run the static check and the relevant tests. These are instructions to a model, so treat its report as you would any agent's.
+
+It is also instructed to end its reply with up to three next steps. The latest ones appear on the project page and under the finished session; choosing one fills the message box and sends nothing.
+
+**Draft to-dos** stay beside the conversation as you scroll, or above the message box in a narrow pane. They include unfinished tasks from the orchestrator’s checklist, even after an interruption, and blockers or missing checks reported in a reply. To write your own, click the pin on a reply. Select text first to start with that excerpt.
+
+**Save as to-do** keeps an item for later without a warning when you finalize. **Do now** sends that task to the orchestrator immediately, leaving your message box untouched. The task stays pending until resolved, dismissed or saved for later. **Resume all** puts pending tasks in the message box without sending. The item menu lets you do that for one task, return to its message, mark it resolved or dismiss it.
+
+A session is named after its first message. The orchestrator is instructed to rename it only when the topic has moved on or that message does not name it, and `/clear` starts a new name.
+
+When a run got something done, it is also instructed to sum that up in a sentence or two. The project page lists the latest three sessions under **Recent work**, with those summaries.
+
+![A project page with a message box, three suggested next steps and three recent sessions with summaries, with demo data](screenshot-project.png)
+
+## Progress, browser and background
+
+- **See the plan and the work side by side.** Show the orchestrator, the workers or both. Each worker has its own transcript, tool calls, diffs, token and cost figures, Stop button and message box.
+- **Long prompts report progress.** Set an interval in **Settings → omp** (off by default) and, while a prompt runs, the orchestrator is asked at that interval what is verified done, what it is working on or blocked by, and what comes next. Reports are kept with the session until `/clear`. Each is an extra call to the orchestrator's model, asked as a side question that neither interrupts the work nor enters its context. None is asked while Arkride waits for usage or for your answer, and your own `/btw` goes first.
+- **Progress bars show estimates.** The orchestrator uses its latest report or checklist. Workers use their own checklists or estimates sent with tool calls. Estimates can drop as the scope grows. When a prompt finishes successfully, **All reports** shows **Completed** and the finish time alongside the start time. Each report keeps its original estimate. Turn off **Show progress bars** in **Settings → omp** to hide the bars.
+- **Your own browser, next to the workspace.** A Chrome or Edge side panel shows Arkride and lets the orchestrator read and operate your open tabs, with the logins you already have. Attach a tab to a message to say which page you mean.
+
+Arkride also keeps working in the tray when you close the window and notifies you when an agent needs you (Settings can turn notifications off). Settings include editors for omp's MCP servers and advisors, and you can add an Open WebUI model as a side assistant.
+
+## Projects
+
+The arrow beside a project in the sidebar folds or expands its sessions. A folded project still shows that one of them needs you, is working or is unread.
+
+Point at a project and click **⋯** to open its folder, archive it or remove it.
+
+**Archive** takes a project and its sessions out of the sidebar and stops any that are working. Sessions and isolated copies are kept. Add the same folder again to bring them back. Adding a folder with the same name somewhere else asks whether to restore the archived project there, for a folder you have moved. **Remove** deletes them from Arkride instead.
+
+## Isolated sessions
+
+A new session can work in its own copy of the project instead of the project folder. Several sessions can then change the same file without touching each other or your files. Before you start a session, click the **Isolated copy** branch icon in the message box. Orange means the session uses a copy; a grey outline means it edits the project directly. Its limits are listed under **Settings → omp** when isolated copies are the default. This choice applies only to that session and cannot be changed afterwards. Set the default under **Settings → omp** or during first-run setup.
+
+![The Finalize changes dialog listing four changed files, one diff open, with demo data](screenshot-finalize.png)
+
+- **Finalize.** The merge icon at the top of the orchestrator is **Finalize changes**; it also takes the place of an isolated session's branch icon in the sidebar while its copy has changes. While the orchestrator or a worker is at work, a ring turns round the icon and it cannot be clicked. Its review shows which files the session changed, with a diff of each, and which other isolated sessions changed the same files. **Finalize** merges the changes into the project folder with a 3-way merge, then deletes the session's copy. Until then the project folder is untouched. A git repository that was made inside the copy must lose its `.git` folder or be moved out first, or its files would be lost.
+- **Unfinished work.** If tasks are pending, the submit button shows their count. Clicking it opens a second dialog listing them by session. Go back, review a session or confirm to continue. This applies to Finalize and both ways of finalizing all. Saved to-dos are excluded. New or changed work needs fresh acknowledgement, including after conflict resolution. Finalizing and `/clear` do not resolve open items.
+- **Finalize all.** The merge icon next to a project appears when an isolated copy has changes. It opens a list of those sessions that are not working, and two ways to finalize them:
+  - **One by one:** oldest first, so each merges with what the ones before it brought in. A session's own agent steps in only on a conflict. One that fails keeps its copy and does not stop the rest.
+  - **With an orchestrator:** a new session reads all the changes, combines them in its own copy, checks the result, then finalizes it. Its orchestrator runs on the **Merge model** from Settings, or the one new sessions start with; the dialog names it. Sessions with no changes are left out. Only the sessions whose work it confirmed lose their copies; the others keep theirs. Until then the listed sessions cannot be finalized on their own; remove the merge session to release them. Finalizing the merge session by hand applies its copy and keeps every listed session's copy.
+- **During a merge or finalization**, the affected sessions appear in grey at the bottom of their project's list. You can still read them. Sending pauses only while Arkride merges files. A merged session stays there, grey, until new work starts in it; then it goes back to the top.
+- **Merge groups.** The sessions an orchestrator merges are listed under its merge session, during the merge and after it. Click the open merge session to fold or expand them, or point at it and click the chevron that replaces its status mark. A session you send a new message after the merge leaves the group. The orchestrator renames the merge session after what the combined changes do.
+- **After finalizing.** Once the result is saved, Arkride cleans up the old copy in the background, including ignored files such as installed dependencies. Your next message gives the session a fresh copy at the same path after cleanup. If something is using the old copy, Arkride retries cleanup later.
+- **Update.** When the project folder has moved on, **Update from project** merges its present state into the session's copy. Project settings saved later in Arkride (MCP servers, advisor) reach a copy only this way.
+- **Conflicts.** Git does the merging, which costs no model tokens. Only when both sides changed something it cannot merge is that session's agent asked to resolve it, in the copy. After **Finalize**, finalizing then goes on by itself; after **Update from project**, you can review the result first. If the agent fails, or you step in, the copy is kept and the project stays untouched.
+
+The project does not have to be a git repository, but git 2.38 or later must be installed.
+
+What it does not do:
+
+- Workers within one session share that session's copy.
+- Files git ignores, such as dependencies, build output and `.env`, are not copied, and submodule contents are not checked out.
+- It separates files, not processes or ports, and it is not a security sandbox: agents run with your permissions and can reach the original folder.
+
+Removing a session or its project deletes the copy, including changes you have not finalized.
+
+## Browser extension
+
+The extension needs Chrome or Edge 120 or later on the same computer as Arkride.
+
+1. Run `npm run build` (already done if you ran `npm start`). The extension is written to `dist/extension`.
+2. Open `chrome://extensions` or `edge://extensions`, turn on Developer mode, choose **Load unpacked** and select `dist/extension`.
+3. In Arkride, open **Settings → omp** and generate a pairing code.
+4. Click the Arkride toolbar icon to open the side panel and paste the code. A code works once and expires after two minutes.
+
+A paired panel has full access to your Arkride workspace. **Page control is off by default.** Turn it on with the **Page control** switch at the top of the panel to let the orchestrator see and operate your open tabs; the choice is remembered. Pages the agent reads can contain hostile instructions, so turn it off when you do not need it.
+
+To point the orchestrator at a page, click the tab button in the message box, which attaches the tab you are looking at, or pick any open tab from the **+** menu. The message then carries each attached tab's id, title and address. The agent can open it only while **Page control** is on; the message box offers to turn it on. Workers cannot use tabs, so their message boxes do not offer them.
+
+The agent can read pages, click, type, press keys, scroll, pick from dropdowns, answer a page's dialogs and take screenshots, and it can open, show, reload, go back in and close tabs. It cannot upload files or run scripts in a page, and it reaches the content of an embedded frame only by position, from a screenshot.
+
+When the desktop app updates itself, open panels load the new version from `dist/extension` and reconnect without a new code. Turn this off with **Update the browser extension with Arkride** in **Settings → omp**. If an update changes the extension's manifest or service worker, the panel asks you to restart the extension, with one button.
+
+Access lasts until you choose **Stop access** or Arkride closes. An update carries it over: Arkride saves the port and hashes of the panels' tokens, and the new version accepts them if it starts within ten minutes. Never share a code. The extension asks for the `debugger`, `tabs`, `scripting`, `storage` and `sidePanel` permissions and access to all URLs.
+
+## Privacy and security
+
+What the Arkride code does:
+
+- **Local listener.** The only server is the browser bridge. It starts when you pair, listens on `127.0.0.1` on a random port, accepts only the extension's origin, and requires a random token.
+- **Network.** Arkride's own request code contacts one kind of remote server: the Open WebUI address you configure, if you do. Redirects are refused. Links you click open in your default browser. The app window's content security policy blocks network requests from the page.
+- **Credentials.** Model provider credentials stay with omp. Arkride asks omp which accounts exist in order to show and select them. An Open WebUI API key is encrypted with Electron's `safeStorage`.
+- **Isolation.** The window runs sandboxed with context isolation.
+
+omp sends your prompts and the code it reads to the model providers you choose, and agents run commands on your machine with your permissions, subject to the approval mode you select for the session. See omp's [What leaves your machine](https://omp.sh/docs/privacy) page. Arkride has not had an independent security review.
+
+## Limitations
+
+- No omp version is pinned, so an omp update can change or break behavior.
+- Unless a session is isolated, its workers change your project folder directly.
+- Some omp terminal commands are unavailable or open in a separate terminal window.
+- macOS builds are signed ad hoc and not notarized.
+- The in-app update works only for a build made with `npm run dist` on the same machine.

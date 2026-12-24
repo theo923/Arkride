@@ -1,0 +1,8 @@
+dist/
+release/
+node_modules/
+package-lock.json
+%SystemDrive%/
+NVIDIA Corporation/
+# The style sheets keep short rules on one line, which Prettier cannot express.
+*.css

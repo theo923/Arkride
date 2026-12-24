@@ -1,0 +1,10 @@
+[extend]
+useDefault = true
+
+# The extension's public key, which keeps its ID the same on every machine. It is not a secret.
+[[allowlists]]
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)src/extension/manifest\.json$''']
+regexTarget = "line"
+regexes = ['''"key": "MIIB''']

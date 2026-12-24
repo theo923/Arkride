@@ -1,0 +1,19 @@
+body { display: flex; flex-direction: column; }
+#bar { flex: none; }
+#root { flex: 1; min-height: 0; overflow: auto; }
+.bar { display: flex; align-items: center; gap: 10px; min-height: 34px; padding: 3px 8px 3px 14px; border-bottom: 1px solid var(--line); font-size: 12px; }
+.bar > .ellipsis { flex: 1; }
+.bar label { display: flex; flex: none; align-items: center; gap: 6px; }
+.bar input { margin: 0; }
+.pairing { display: flex; min-height: 100%; padding: 20px; }
+.pairing section {
+  margin: auto; width: min(100%, 420px); padding: 28px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+}
+.pairing h1 { font-size: 21px; line-height: 1.3; margin: 18px 0 8px; }
+.pairing strong { color: var(--fg); }
+.pairing form { display: grid; gap: 8px; margin-top: 22px; }
+.pairing input { width: 100%; min-width: 0; }
+.pairing .row { flex-wrap: wrap; }
+.pairing button { margin-top: 12px; padding: 8px 14px; justify-content: center; cursor: pointer; }
+.pairing button:disabled { cursor: wait; }

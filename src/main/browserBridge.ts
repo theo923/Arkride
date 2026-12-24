@@ -1,0 +1,275 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer, type Server } from 'node:http';
+import { WebSocket, WebSocketServer } from 'ws';
+import manifest from '../extension/manifest.json' with { type: 'json' };
+import { BROWSER_MAX_REQUEST_BYTES, type BrowserToolArgs, type BrowserToolContent, HANDOVER_MS } from '../shared/browser.ts';
+import type { Push } from '../shared/types.ts';
+import type { BrowserStatus } from './preload.ts';
+
+// Chromium encodes each nibble of the first 128 bits as a letter from a to p.
+const digest = createHash('sha256').update(Buffer.from(manifest.key, 'base64')).digest('hex');
+const origin = 'chrome-extension://' + digest.slice(0, 32).replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
+const host = '127.0.0.1';
+const maxQueuedBytes = 64 * 1024 * 1024;
+const authTimeout = 5000;
+const toolTimeout = 60_000;
+const maxResumeTokens = 8;
+
+type Call = (method: string, args: unknown[]) => unknown;
+
+export function dispatch(handlers: object, method: string, args: unknown[]) {
+  if (typeof method !== 'string' || !Object.hasOwn(handlers, method)) throw new Error('Unknown method');
+  if (!Array.isArray(args)) throw new Error('Invalid arguments');
+  return (handlers as Record<string, (...args: unknown[]) => unknown>)[method](...args);
+}
+
+function send(socket: WebSocket, text: string) {
+  if (socket.readyState !== WebSocket.OPEN) return;
+  // A single snapshot can be large even when the reader is keeping up.
+  if (socket.bufferedAmount >= maxQueuedBytes) return socket.terminate();
+  socket.send(text, error => {
+    if (error) socket.terminate();
+  });
+}
+
+const newToken = () => randomBytes(32).toString('base64url');
+const hashOf = (token: string) => createHash('sha256').update(token).digest('base64url');
+/** Both are 43 ASCII characters. */
+const sameToken = (a: string, b: string) => timingSafeEqual(Buffer.from(a), Buffer.from(b));
+
+function isContent(value: unknown): value is BrowserToolContent[] {
+  return (
+    Array.isArray(value) &&
+    value.every(block => (block?.type === 'text' && typeof block.text === 'string') || (block?.type === 'image' && typeof block.data === 'string' && typeof block.mimeType === 'string'))
+  );
+}
+
+/** Lets the paired panels come back after an update. Holds hashes, so whoever reads it cannot connect with it. */
+export interface Handover {
+  port: number;
+  resume: string[];
+  expiresAt: number;
+}
+
+interface PendingTool {
+  socket: WebSocket;
+  resolve(content: BrowserToolContent[]): void;
+  reject(error: Error): void;
+}
+
+export class BrowserBridge {
+  #call: Call;
+  #onConnect: () => void;
+  #server?: Server;
+  #ws = new WebSocketServer({ noServer: true, maxPayload: BROWSER_MAX_REQUEST_BYTES, perMessageDeflate: false });
+  /** The client used last comes last. */
+  #paired = new Set<WebSocket>();
+  /** Hashes of the tokens that let a paired panel connect again, until access is stopped. Oldest first. The tokens are never kept. */
+  #resume = new Set<string>();
+  #tools = new Map<number, PendingTool>();
+  #lastTool = 0;
+  #pending?: { token: string; expiresAt: number; timer: NodeJS.Timeout };
+  #port = 0;
+
+  constructor(call: Call, onConnect: () => void) {
+    this.#call = call;
+    this.#onConnect = onConnect;
+  }
+
+  get connected() {
+    return this.#paired.size;
+  }
+
+  status(): BrowserStatus {
+    const pending = this.#pending;
+    if (!pending || pending.expiresAt <= Date.now()) return { connected: this.connected };
+    return { connected: this.connected, code: `${this.#port}:${pending.token}`, expiresAt: pending.expiresAt };
+  }
+
+  /** Port 0 takes any free one. */
+  async #listen(port: number) {
+    const server = createServer((_request, response) => response.writeHead(404, { Connection: 'close' }).end());
+    this.#server = server;
+    server.maxConnections = 16;
+    server.on('connection', socket => {
+      const timer = setTimeout(() => socket.destroy(), authTimeout);
+      socket.once('close', () => clearTimeout(timer));
+      socket.once('upgradeAccepted', () => clearTimeout(timer));
+    });
+    server.on('upgrade', (request, socket, head) => {
+      if (server !== this.#server || request.url !== '/arkride' || request.headers.host !== `${host}:${this.#port}` || request.headers.origin !== origin || this.#ws.clients.size - this.connected >= 4)
+        return socket.destroy();
+      this.#ws.handleUpgrade(request, socket, head, client => {
+        socket.emit('upgradeAccepted');
+        // Limit fragmented handshakes before ws assembles a full message.
+        let bytes = 0;
+        const limit = (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (bytes > 4096) client.close(1008);
+        };
+        socket.prependListener('data', limit);
+        this.#accept(client, () => socket.off('data', limit));
+      });
+    });
+    server.on('error', () => {
+      if (this.#server === server) this.stop();
+    });
+    server.listen(port, host);
+    await once(server, 'listening');
+    const address = server.address();
+    if (server !== this.#server || !address || typeof address === 'string') {
+      server.close();
+      throw new Error('Pairing cancelled');
+    }
+    this.#port = address.port;
+  }
+
+  /** Before quitting for an update: tells the panels to wait for the new build, which gets the result. */
+  handOver(): Handover | undefined {
+    if (!this.#resume.size) return undefined;
+    for (const socket of this.#paired) send(socket, JSON.stringify({ updating: true }));
+    return { port: this.#port, resume: [...this.#resume], expiresAt: Date.now() + HANDOVER_MS };
+  }
+
+  /** Lets the panels of the build before the update connect again. Rejects when the port is taken by now. */
+  async restore({ port, resume, expiresAt }: Handover) {
+    if (expiresAt <= Date.now()) return;
+    // Known before the first panel can ask.
+    this.#resume = new Set(resume);
+    await this.#listen(port);
+  }
+
+  async pair() {
+    if (!this.#server) await this.#listen(0);
+    if (!this.#port) throw new Error('Pairing already in progress');
+    this.#clearCode();
+    this.#pending = {
+      token: newToken(),
+      expiresAt: Date.now() + 120_000,
+      timer: setTimeout(() => {
+        this.#clearCode();
+        if (!this.#resume.size) this.stop();
+      }, 120_000),
+    };
+    return this.status();
+  }
+
+  #clearCode() {
+    clearTimeout(this.#pending?.timer);
+    this.#pending = undefined;
+  }
+
+  /** The token to resume with, when `token` is the pending code or an earlier resume token. */
+  #authenticate(token: unknown) {
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
+    if (this.#resume.has(hashOf(token))) return token;
+    const pending = this.#pending;
+    if (!pending || pending.expiresAt <= Date.now() || !sameToken(token, pending.token)) return null;
+    this.#clearCode();
+    const resume = newToken();
+    this.#resume.add(hashOf(resume));
+    if (this.#resume.size > maxResumeTokens) {
+      const [oldest] = this.#resume;
+      this.#resume.delete(oldest!);
+    }
+    return resume;
+  }
+
+  stop() {
+    this.#clearCode();
+    this.#resume.clear();
+    this.#paired.clear();
+    this.#server?.close();
+    this.#server?.closeAllConnections();
+    this.#server = undefined;
+    this.#port = 0;
+    for (const socket of this.#ws.clients) socket.terminate();
+  }
+
+  #accept(socket: WebSocket, authenticated: () => void) {
+    const timer = setTimeout(() => socket.terminate(), authTimeout);
+    socket.on('error', () => socket.terminate());
+    socket.once('close', () => {
+      clearTimeout(timer);
+      this.#paired.delete(socket);
+      for (const tool of this.#tools.values()) if (tool.socket === socket) tool.reject(new Error('The Arkride side panel was closed'));
+    });
+    let active = 0;
+    socket.on('message', async (data, binary) => {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      const paired = this.#paired.has(socket);
+      if (binary || !Buffer.isBuffer(data) || (!paired && data.length > 128)) return socket.close(1008);
+      let message;
+      try {
+        message = JSON.parse(data.toString());
+      } catch {
+        return socket.close(1008);
+      }
+      if (!paired) {
+        const resume = this.#authenticate(message?.token);
+        if (!resume) return socket.close(1008);
+        clearTimeout(timer);
+        authenticated();
+        this.#paired.add(socket);
+        send(socket, JSON.stringify({ ready: true, resume }));
+        this.#onConnect();
+        return;
+      }
+      if (message?.toolResult) return this.#toolResult(socket, message.toolResult);
+      const { id, method, args } = message ?? {};
+      if (!Number.isSafeInteger(id) || typeof method !== 'string' || !Array.isArray(args)) return socket.close(1008);
+      this.#paired.delete(socket);
+      this.#paired.add(socket);
+      if (active >= 64) return send(socket, JSON.stringify({ id, error: 'Too many requests in progress. Try again shortly.' }));
+      active++;
+      try {
+        const result = await this.#call(method, args);
+        send(socket, JSON.stringify({ id, result }));
+      } catch (error) {
+        send(socket, JSON.stringify({ id, error: error instanceof Error ? error.message : String(error) }));
+      } finally {
+        active--;
+      }
+    });
+  }
+
+  #toolResult(socket: WebSocket, { id, content, error }: { id?: unknown; content?: unknown; error?: unknown }) {
+    const tool = this.#tools.get(id as number);
+    if (tool?.socket !== socket) return;
+    if (typeof error === 'string') tool.reject(new Error(error));
+    else if (isContent(content)) tool.resolve(content);
+    else tool.reject(new Error('The Arkride side panel sent an invalid result'));
+  }
+
+  /** Has the panel used last act on the user's tabs. */
+  async tool(args: BrowserToolArgs, signal: AbortSignal): Promise<BrowserToolContent[]> {
+    signal.throwIfAborted();
+    const socket = [...this.#paired].findLast(entry => entry.readyState === WebSocket.OPEN);
+    if (!socket) throw new Error('Open the Arkride side panel in Chrome or Edge first.');
+    const id = ++this.#lastTool;
+    const { promise, resolve, reject } = Promise.withResolvers<BrowserToolContent[]>();
+    const cancel = (reason: string) => {
+      send(socket, JSON.stringify({ toolCancel: id }));
+      reject(new Error(reason));
+    };
+    const onAbort = () => cancel('The browser action was cancelled');
+    const timer = setTimeout(() => cancel('The browser did not answer within 60 seconds'), toolTimeout);
+    signal.addEventListener('abort', onAbort);
+    this.#tools.set(id, { socket, resolve, reject });
+    send(socket, JSON.stringify({ tool: { id, args } }));
+    try {
+      return await promise;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      this.#tools.delete(id);
+    }
+  }
+
+  push(push: Push) {
+    if (!this.connected) return;
+    const text = JSON.stringify({ push });
+    for (const socket of this.#paired) send(socket, text);
+  }
+}
