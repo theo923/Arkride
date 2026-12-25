@@ -9,6 +9,8 @@ if [ "$(id -u)" = 0 ]; then
     chown "$USER_ID:$GROUP_ID" /config
     exec gosu "$USER_ID:$GROUP_ID" "$0" "$@"
 fi
+# gosu sets HOME=/ for a UID without a passwd entry; omp and Arkride keep their state under HOME.
+export HOME=/config
 if [ "${0##*/}" = arkride-login ]; then
     exec omp login
 fi
