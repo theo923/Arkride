@@ -9,7 +9,7 @@
   <Support>https://github.com/theo923/Arkride/issues</Support>
   <ReadMe>https://github.com/theo923/Arkride#docker-on-unraid</ReadMe>
   <Overview>Run omp coding sessions in one shared Arkride desktop over HTTPS. Anyone who can sign in can run commands and edit mounted files. Use only on a trusted LAN or VPN.</Overview>
-  <Requires>After startup, create a login in the Unraid terminal: docker exec -it arkride webauth-user add owner</Requires>
+  <Requires>After startup, create a login in the Unraid terminal: docker exec -it Arkride webauth-user add owner</Requires>
   <Category>Tools: Productivity:</Category>
   <WebUI>https://[IP]:[PORT:5800]/</WebUI>
   <Icon>https://raw.githubusercontent.com/theo923/Arkride/main/build/icon.png</Icon>
