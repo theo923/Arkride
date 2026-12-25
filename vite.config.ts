@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
@@ -24,6 +25,11 @@ export default defineConfig(({ mode }) => {
         },
       },
     ],
-    build: { outDir: `../../dist/${target}`, emptyOutDir: true },
+    build: {
+      outDir: `../../dist/${target}`,
+      emptyOutDir: true,
+      // The desktop companion is a second page of the renderer.
+      ...(target === 'renderer' && { rolldownOptions: { input: ['index.html', 'companion.html'].map(page => fileURLToPath(new URL(`src/renderer/${page}`, import.meta.url))) } }),
+    },
   };
 });

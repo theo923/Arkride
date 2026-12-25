@@ -1,5 +1,6 @@
 import type * as ElectronRuntime from 'electron';
 import type * as TrayRuntime from './background.ts';
+import type * as CompanionRuntime from './companion.ts';
 import { projectFolder, startWeb, webCipher } from './web.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -64,6 +65,7 @@ function desktop(): typeof ElectronRuntime {
   return require('electron');
 }
 const tray: typeof TrayRuntime | undefined = web ? undefined : require('./background.ts');
+const companions: typeof CompanionRuntime | undefined = web ? undefined : require('./companion.ts');
 const data = process.env.ARKRIDE_DATA || (web ? '/config/arkride' : adoptDataFolder(desktop().app.getPath('appData')));
 if (!web) desktop().app.setPath('userData', data);
 const workspaces = new Workspaces(join(data, 'workspaces'));
@@ -83,6 +85,7 @@ const BUILD = web ? null : readStamp(join(__dirname, '../build.json'));
 const MODE = updateMode(web || desktop().app.isPackaged, process.execPath, process.env);
 let window: ElectronRuntime.BrowserWindow | null = null;
 let background: Background | null = null;
+let companion: CompanionRuntime.Companion | undefined;
 /** A quit is under way: closing the window no longer hides it. */
 let quitting = false;
 let store: Store;
@@ -109,6 +112,7 @@ let updateTimer: NodeJS.Timeout | undefined;
 function push(message: Push) {
   browser.push(message);
   if (window && !window.isDestroyed()) window.webContents.send('push', message);
+  if (message.type === 'session' || message.type === 'app') companion?.refresh();
 }
 
 /** Never two reads at once: asking during one joins it. */
@@ -1232,6 +1236,7 @@ const handlers = {
       desktopNotifications,
       updateExtension,
       orbit: settings.orbit === true,
+      companion: settings.companion === true,
       preferredAccounts,
       disabledAccounts,
       fallbackModels: fallbacks,
@@ -1241,6 +1246,7 @@ const handlers = {
     if ((webui() !== null) !== hadAssistant || otherLimit || !isDeepStrictEqual(fallbacks, fallbackModels)) for (const entry of sessions.values()) entry.reload();
     if (progressReportMinutes !== reportedEvery) for (const entry of sessions.values()) entry.timeReports();
     applyOrbit();
+    companion?.apply();
     changed();
     if (otherOmp) refreshQuotaAgain();
   },
@@ -1358,6 +1364,7 @@ function registerDesktop() {
     const shot = window!;
     // Hidden while full screen, a macOS window leaves a black screen behind.
     if (!(MAC && shot.isFullScreen())) shot.hide();
+    companion?.suspend(true);
     try {
       // Long enough for the window to leave the screen.
       await delay(250);
@@ -1379,6 +1386,7 @@ function registerDesktop() {
       }
       return { mimeType, data: bytes.toString('base64') };
     } finally {
+      companion?.suspend(false);
       if (!shot.isDestroyed()) {
         shot.show();
         shot.focus();
@@ -1408,7 +1416,12 @@ function createWindow() {
   });
   // macOS has one menu for the whole app, set at start.
   if (!MAC) window.setMenu(null);
-  window.on('closed', () => (window = null));
+  window.on('closed', () => {
+    window = null;
+    // It must not keep the app going by itself.
+    companion?.destroy();
+  });
+  window.on('focus', () => companion?.seen());
   window.once('ready-to-show', () => window?.show());
   window.on('focus', refreshStaleQuota);
   window.on('show', refreshStaleQuota);
@@ -1440,6 +1453,7 @@ function createWindow() {
   // Windows is shutting down or signing out: end omp now rather than leave it to be killed.
   window.on('session-end', () => app.quit());
   void window.loadFile(PAGE);
+  companion?.apply();
 }
 
 function restoreWorkspaces() {
@@ -1512,6 +1526,35 @@ else {
         browser.restore(browserHandover).catch(error => appendLog(store.folder, `The browser panels could not be reconnected after the update: ${(error as Error).message}`));
       }
       applyOrbit();
+      companion = new companions!.Companion({
+        enabled: () => !quitting && !!window && store.data.settings.companion === true,
+        sessions: () =>
+          [...sessions.values()].map(live => ({
+            id: live.record.id,
+            title: live.record.title,
+            updatedAt: live.record.updatedAt,
+            needsInput: live.needsInput,
+            busy: live.isBusy,
+            agents: live.agents,
+          })),
+        focused: () => !!window?.isFocused(),
+        open(sessionId) {
+          reveal();
+          // The click was on another window of ours; macOS does not bring the app forward for that.
+          if (MAC) app.focus({ steal: true });
+          if (sessionId) push({ type: 'focus', sessionId });
+        },
+        hide() {
+          store.data.settings = { ...store.data.settings, companion: false };
+          companion!.apply();
+          changed();
+        },
+        position: () => store.data.companionPosition,
+        savePosition(position) {
+          store.data.companionPosition = position;
+          saver.save();
+        },
+      });
       restoreWorkspaces();
       if (MAC) {
         // Without an Edit menu macOS has no copy or paste shortcuts.
@@ -1571,6 +1614,7 @@ else {
       quitting = true;
       browser.stop();
       orbit?.stop();
+      companion?.destroy();
       background?.dispose(); // Stopping below is not work finishing.
       if (stopped || sessions.size === 0) return;
       event.preventDefault();

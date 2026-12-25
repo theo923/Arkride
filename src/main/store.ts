@@ -20,6 +20,8 @@ interface Saved {
   browserHandover?: Handover;
   /** The user was told that closing the window leaves work running. */
   toldAboutTray?: boolean;
+  /** Where the user left the companion's window. */
+  companionPosition?: { x: number; y: number };
 }
 
 const EMPTY: Saved = {

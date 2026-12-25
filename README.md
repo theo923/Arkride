@@ -31,6 +31,7 @@
 - **Any model, per role.** Mix providers and thinking levels.
 - **Usage aware.** Preferred accounts, fallback models and automatic resume.
 - **Your browser.** A Chrome and Edge side panel that can work with your tabs.
+- **Desktop companion.** An optional floating creature that shows what your sessions are doing.
 
 ## Quick start
 

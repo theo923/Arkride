@@ -31,6 +31,12 @@ When a run got something done, it is also instructed to sum that up in a sentenc
 
 Arkride also keeps working in the tray when you close the window and notifies you when an agent needs you (Settings can turn notifications off). Settings include editors for omp's MCP servers and advisors, and you can add an Open WebUI model as a side assistant.
 
+### Desktop companion
+
+Turn on **Show the desktop companion** in **Settings → omp** (off by default, desktop app only) and a small creature floats above your other windows. It shows one session: one that needs your answer first, else one at work, else one that finished or failed since you last looked at Arkride; among several, the latest. It animates what that session is doing, such as reading, editing, running a command or waiting for its workers.
+
+Click it to bring Arkride forward on that session, and drag it wherever you like. Clicks around it go to the windows underneath. It stays while Arkride is in the tray and goes when Arkride quits.
+
 ## Projects
 
 The arrow beside a project in the sidebar folds or expands its sessions. A folded project still shows that one of them needs you, is working or is unread.

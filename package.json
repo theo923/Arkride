@@ -31,7 +31,7 @@
   "main": "dist/main/main.cjs",
   "scripts": {
     "postinstall": "install-electron",
-    "build": "npm install --no-save --no-audit --no-fund --include=dev && node scripts/stamp.mjs --clear && npm run build:web && npm run build:extension && esbuild src/main/preload.ts --bundle --platform=node --target=node22 --format=cjs --external:electron --outfile=dist/main/preload.cjs && node scripts/stamp.mjs",
+    "build": "npm install --no-save --no-audit --no-fund --include=dev && node scripts/stamp.mjs --clear && npm run build:web && npm run build:extension && esbuild src/main/preload.ts --bundle --platform=node --target=node22 --format=cjs --external:electron --outfile=dist/main/preload.cjs && esbuild src/main/companionPreload.ts --bundle --platform=node --target=node22 --format=cjs --external:electron --outfile=dist/main/companionPreload.cjs && node scripts/stamp.mjs",
     "build:web": "vite build && esbuild src/main/main.ts --bundle --platform=node --target=node22 --format=cjs --external:electron --define:process.env.WS_NO_BUFFER_UTIL=true --define:process.env.WS_NO_UTF_8_VALIDATE=true --outfile=dist/main/main.cjs && node scripts/modelDates.mjs",
     "build:extension": "vite build --mode extension",
     "start": "npm run build && electron .",

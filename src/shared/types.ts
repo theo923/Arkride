@@ -385,6 +385,8 @@ export interface Settings {
   updateExtension: boolean;
   /** Whether Orbit, the iPhone remote, may use the sessions; off unless turned on. */
   orbit?: boolean;
+  /** Whether the companion floats on the desktop; off unless turned on. */
+  companion?: boolean;
 }
 
 /** What tells a signed-in account apart across quota reads. */

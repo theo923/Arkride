@@ -491,6 +491,11 @@ export function Settings() {
                 </label>
                 <p className="faint">Tells you when a session needs you or work finishes while you are elsewhere.</p>
                 <label className="check">
+                  <input type="checkbox" checked={settings.companion === true} onChange={event => setSettings({ ...settings, companion: event.target.checked })} />
+                  Show the desktop companion
+                </label>
+                <p className="faint">A small creature that stays above your other windows and shows what sessions are doing. Click it to open Arkride.</p>
+                <label className="check">
                   <input type="checkbox" checked={settings.orbit === true} onChange={event => setSettings({ ...settings, orbit: event.target.checked })} />
                   Let Orbit use these sessions
                 </label>
