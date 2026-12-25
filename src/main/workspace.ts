@@ -33,6 +33,8 @@ type Stage = { mode: string; object: string; stage: string; path: string };
 /** Our conflict labels are the commit ids given to merge-tree, so ordinary text with markers does not match. */
 const MARKERS = '^(<{7}|>{7}) [0-9a-f]{40}';
 const EXCLUDE = 'node_modules/\n.venv/\nvenv/\n__pycache__/\n';
+/** A plain folder's first copy stores it all, then writes it out again: past this it takes minutes and fills the disk. */
+const PLAIN_LIMIT = 2 * 1024 ** 3;
 /**
  * Outranks the project's .gitattributes, so a plain folder keeps its exact bytes, and no blob needs converting, which
  * would stop git streaming it into the first pack. `-working-tree-encoding` is an error to git, hence `!`.
@@ -113,6 +115,19 @@ async function requireGit(cwd: string) {
 
 function nestedRefusal(paths: string[]) {
   return new Error(`This folder contains other git repositories: ${paths.join(', ')}. Add those as projects and work in them instead.`);
+}
+
+/** Stops before git reads a plain folder too large to copy. What git ignores does not count. */
+async function refuseTooLarge(side: Side, limit: number) {
+  let size = 0;
+  for (const path of fields(await git(side, ['ls-files', '-z', '--others', '--exclude-standard']))) {
+    // A file may go while the list is read.
+    size += (await lstat(join(side.cwd, path)).catch(() => null))?.size ?? 0;
+    if (size > limit)
+      throw new Error(
+        `This folder holds more than ${limit / 1024 ** 3} GB, too much for an isolated copy. Turn off Isolated copy to work in the folder itself, or list its large files in a .gitignore there.`,
+      );
+  }
 }
 
 async function commit(side: Side, tree: string, parent: string) {
@@ -207,9 +222,11 @@ async function removeTree(folder: string) {
 export class Workspaces {
   #folder: string;
   #queues = new Map<string, Promise<unknown>>();
+  #plainLimit: number;
 
-  constructor(folder: string) {
+  constructor(folder: string, plainLimit = PLAIN_LIMIT) {
     this.#folder = resolve(folder);
+    this.#plainLimit = plainLimit;
   }
 
   /** One change at a time per project; a failure does not stop the next. */
@@ -268,7 +285,9 @@ export class Workspaces {
     await rm(join(gitDir, 'index.lock'), { force: true });
     // The first time, one pack instead of a file per blob, which is many times faster on Windows. Never in the config:
     // diffs would treat every file as binary. A failed `add` writes no index, so the next try streams again.
-    const packed = existsSync(join(gitDir, 'index')) ? [] : ['-c', 'core.bigFileThreshold=1'];
+    const first = !existsSync(join(gitDir, 'index'));
+    if (first) await refuseTooLarge(side, this.#plainLimit);
+    const packed = first ? ['-c', 'core.bigFileThreshold=1'] : [];
     const added = await run(side, [...packed, 'add', '-A']);
     if (added.code !== 0) {
       const empty = [...added.err.matchAll(/'(.+?)\/?' does not have a commit checked out/g)].map(match => match[1]);

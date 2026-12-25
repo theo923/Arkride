@@ -410,6 +410,18 @@ test("uncommitted work is copied, and the user's HEAD, status and staged state s
   assert.equal(git(repo, 'diff', '--cached'), before[2]);
 });
 
+test('a plain folder too large to copy is refused until git ignores the large files', async () => {
+  const { path, data, project } = setup(false);
+  const workspaces = new Workspaces(data, 1024);
+  write(path, 'assets/big.bin', Buffer.alloc(2048));
+  await assert.rejects(workspaces.create(project, 'one'), /too much for an isolated copy/);
+  assert.equal(existsSync(workspaces.folderOf('one')), false);
+  write(path, '.gitignore', 'assets/\n');
+  const one = await workspaces.create(project, 'one');
+  assert.equal(read(one.cwd, 'a.txt'), lines());
+  assert.equal(existsSync(join(one.cwd, 'assets')), false);
+});
+
 test('a project in a subfolder of a repository works in the same subfolder of the copy', async () => {
   const { repo, path, create, apply } = setup(true, { sub: 'packages/app' });
   const one = await create('one');

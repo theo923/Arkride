@@ -507,7 +507,22 @@ export interface UpdateState {
   mode: 'source' | 'installed' | 'portable';
 }
 
+/** A question in the app's own dialog, answered with the index of a button. */
+export interface DialogRequest {
+  id: string;
+  title?: string;
+  message: string;
+  detail?: string;
+  buttons: string[];
+  /** The accented button, which Enter presses; the first if unset. */
+  primary?: number;
+  /** What Escape answers; the first button if unset. */
+  cancelId?: number;
+  kind?: 'question' | 'error' | 'warning';
+}
+
 export type Push =
+  | { type: 'dialog'; dialog: DialogRequest }
   | { type: 'app'; app: AppSnapshot }
   | { type: 'session'; id: string; state: SessionState; agents: Record<string, AgentPatch> }
   | { type: 'focus'; sessionId: string }

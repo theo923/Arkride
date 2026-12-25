@@ -56,7 +56,7 @@ A new session can work in its own copy of the project instead of the project fol
 - **Update.** When the project folder has moved on, **Update from project** merges its present state into the session's copy. Project settings saved later in Arkride (MCP servers, advisor) reach a copy only this way.
 - **Conflicts.** Git does the merging, which costs no model tokens. Only when both sides changed something it cannot merge is that session's agent asked to resolve it, in the copy. After **Finalize**, finalizing then goes on by itself; after **Update from project**, you can review the result first. If the agent fails, or you step in, the copy is kept and the project stays untouched.
 
-The project does not have to be a git repository, but git 2.38 or later must be installed.
+The project does not have to be a git repository, but git 2.38 or later must be installed. A folder without git that holds more than 2 GB is not copied: turn off **Isolated copy** for it, or list its large files in a `.gitignore` there.
 
 What it does not do:
 

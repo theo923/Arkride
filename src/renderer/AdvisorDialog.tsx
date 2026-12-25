@@ -2,6 +2,7 @@ import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { ADVISOR_TOOLS, type AdvisorEntry, type AdvisorFile, type AdvisorScope, type ModelInfo } from '../shared/types.ts';
 import { modelOf } from './advisorModel.ts';
 import { Frame } from './CommandDialogs.tsx';
+import { askDialog } from './dialogQueue.ts';
 import { ModelPicker } from './ModelPicker.tsx';
 import { errorText, loadModels, useStore } from './store.ts';
 
@@ -194,7 +195,15 @@ export function AdvisorDialog() {
     );
   }, []);
 
-  const mayClose = () => !busy.current && (!changed.length || confirm('Discard the changes to the advisors?'));
+  /** Says no while it asks about unsaved changes, and closes on the answer. */
+  const mayClose = () => {
+    if (busy.current) return false;
+    if (!changed.length) return true;
+    void askDialog({ message: 'Discard the changes to the advisors?', buttons: ['Cancel', 'Discard'], primary: 1 }).then(choice => {
+      if (choice === 1) dialog.current?.close();
+    });
+    return false;
+  };
   const save = async () => {
     if (busy.current || !files || !drafts || !changed.length) return;
     busy.current = true;
