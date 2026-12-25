@@ -88,16 +88,10 @@ jobs:
           name: SHA256SUMS
           path: SHA256SUMS
           if-no-files-found: error
-      - name: Publish the release
+      - name: Create a draft release
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        # A release made on the GitHub releases page already exists, so it only needs the files.
-        run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" files/* SHA256SUMS --clobber
-          else
-            gh release create "$TAG" files/* SHA256SUMS --verify-tag --title "$TAG" --generate-notes
-          fi
+        run: gh release create "$TAG" files/* SHA256SUMS --draft --verify-tag --title "$TAG" --generate-notes
