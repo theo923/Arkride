@@ -89,7 +89,14 @@ Access lasts until you choose **Stop access** or Arkride closes. An update carri
 
 Orbit is a separate iPhone remote for omp with a host program on your Windows computer. Turn on **Let Orbit use these sessions** in **Settings → omp**, and the host lists your 50 most relevant Arkride sessions ahead of omp's own: those that need you, then those at work, then the latest. It is off by default.
 
-From the phone you can read the orchestrator's conversation, send or queue messages, stop its turn, answer its questions, switch its model and look at its to-dos and skills. A message starts a session that is not running. Workers' own transcripts, omp's goal mode, forms, secret inputs and Open WebUI tool approvals stay on the computer.
+From the phone you can:
+
+- see every project and session, start, fork and remove sessions, and choose their models, permissions and whether they work in their own copy;
+- read the orchestrator and each worker, send or queue messages with pictures, stop or remove workers, answer questions and approve tool calls;
+- follow to-dos, open items, next steps, progress reports and account usage, which is shown without email addresses or account ids;
+- review an isolated session's changes, finalize one session or a whole project, or merge sessions with an orchestrator.
+
+A message starts a session that is not running. Settings, MCP servers, provider accounts, adding or removing projects, terminals, updates, forms and secret inputs stay on the computer. The phone shows the latest 120 entries of a conversation and shortens long ones; pictures sent before are only counted. An older Orbit shows the orchestrator's conversation alone.
 
 Arkride must be running. Turning the setting off or quitting disconnects the phone at once.
 
@@ -99,7 +106,7 @@ Arkride must be running. Turning the setting off or quitting disconnects the pho
 
 What Arkride desktop does:
 
-- **Local listeners.** There are two, each on `127.0.0.1` on a random port. The browser bridge starts when you pair, accepts only the extension's origin, and requires a random token. The Orbit bridge runs while **Let Orbit use these sessions** is on, refuses web pages, and requires a random token that changes at every start. Arkride keeps it in `orbit.json` in its data folder, so any program running as you can read it and control your sessions. Orbit itself decides what reaches your phone.
+- **Local listeners.** There are two, each on `127.0.0.1` on a random port. The browser bridge starts when you pair, accepts only the extension's origin, and requires a random token. The Orbit bridge runs while **Let Orbit use these sessions** is on, refuses web pages, and requires a random token that changes at every start. Arkride keeps it in `orbit.json` in its data folder, so any program running as you can read it and control your sessions, start new ones with any permissions and finalize their changes into your projects. It gives out project names, transcripts and changes, but no settings, credentials or account identities. Orbit itself decides what reaches your phone.
 - **Network.** Arkride's own request code contacts one kind of remote server: the Open WebUI address you configure, if you do. Redirects are refused. Links you click open in your default browser. The app window's content security policy blocks network requests from the page.
 - **Credentials.** Model provider credentials stay with omp. Arkride asks omp which accounts exist in order to show and select them. An Open WebUI API key is encrypted with Electron's `safeStorage`.
 - **Isolation.** The window runs sandboxed with context isolation.
