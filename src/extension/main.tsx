@@ -1,171 +1,83 @@
-import { type ReactNode, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
+import type { Bridge } from '../main/preload.ts';
 import { mount } from '../renderer/mount.tsx';
+import { refreshWorkspace } from '../renderer/store.ts';
+import { tabStore } from '../shared/browser.ts';
+import type { Push } from '../shared/types.ts';
 import { Bar } from './Bar.tsx';
-import { connect, type Desktop, parseCode, RejectedError, returned } from './bridge.ts';
-import { watchTabs } from './tabs.ts';
-import * as tools from './tools.ts';
-import { outdated, restart, savedDesktop } from './update.ts';
+import { channel } from './port.ts';
 import './styles.css';
 
 const root = createRoot(document.getElementById('root')!);
 const bar = createRoot(document.getElementById('bar')!);
-
-/** Opens the workspace, and leaves what the next page load needs to come back without a code. */
-async function join(desktop: Desktop) {
-  const { bridge, resume } = await connect(desktop, tools, updating => {
-    bar.render(null);
-    if (updating) void follow(desktop.port);
-    else root.render(<Lost />);
-  });
-  void chrome.storage.session.set({ desktop: { port: desktop.port, token: resume } satisfies Desktop });
-  window.arkride = { ...bridge, browser: watchTabs() };
-  bar.render(<Bar />);
-  mount(root);
-}
-
-/** The desktop is switching to a newer build. Loading this page again then gives the panel that came with it. */
-async function follow(port: number) {
-  root.render(
-    <Card title="Updating Arkride…">
-      <p className="faint" role="status">
-        This panel updates and reconnects by itself once the new version is running.
-      </p>
-    </Card>,
-  );
-  if (await returned(port)) location.reload();
-  else root.render(<Lost />);
-}
-
-async function forget() {
-  await chrome.storage.session.remove('desktop');
-  location.reload();
-}
-
-function Card({ title, children }: { title: string; children: ReactNode }) {
-  return (
+const pending = new Map<number, PromiseWithResolvers<unknown>>();
+const listeners = new Set<(push: Push) => void>();
+const tabs = tabStore(control => post({ control }));
+let next = 0;
+let mounted = false;
+let online = false;
+let post: (message: object) => void;
+function offline(message: string, name: string) {
+  online = false;
+  for (const request of pending.values()) request.reject(new Error('Disconnected from Arkride desktop.'));
+  pending.clear();
+  document.getElementById('root')!.hidden = true;
+  bar.render(
     <main className="pairing">
-      <section aria-labelledby="pairing-title">
+      <section>
         <div className="brand">
           <img src="icon.png" width="28" height="28" alt="" />
           Arkride
         </div>
-        <h1 id="pairing-title">{title}</h1>
-        {children}
+        <h1>Connect to Arkride desktop</h1>
+        <strong>{name}</strong>
+        <p role="status" className="faint">
+          {message}
+        </p>
+        <button className="primary" onClick={() => post({ retry: true })}>
+          Retry now
+        </button>
       </section>
-    </main>
+    </main>,
   );
 }
-
-function Lost() {
-  return (
-    <Card title="Desktop connection lost">
-      <p className="faint">
-        Start Arkride on this computer, then retry. If it was restarted or access was stopped, generate a new code under <strong>Settings → omp</strong>.
-      </p>
-      <div className="row">
-        {/* A fresh page, so nothing of the earlier connection stays. */}
-        <button className="primary" autoFocus onClick={() => location.reload()}>
-          Retry
-        </button>
-        <button onClick={() => void forget()}>Use a new code</button>
-      </div>
-    </Card>
-  );
-}
-
-function Restart({ desktop }: { desktop?: Desktop }) {
-  return (
-    <Card title="Restart the extension">
-      <p className="faint">
-        This update changes a part of the extension that the browser only loads on a restart. This panel closes; click the Arkride icon in the toolbar to open it again.
-        {desktop && ' You stay paired.'}
-      </p>
-      <div className="row">
-        <button className="primary" autoFocus onClick={() => void restart(desktop)}>
-          Restart extension
-        </button>
-        <button onClick={() => void resume(desktop)}>Not now</button>
-      </div>
-    </Card>
-  );
-}
-
-/** `unreachable`: a saved pairing got no answer. Stopping access or restarting the desktop ends it, so a code is asked for right away. */
-function Pairing({ unreachable = false }: { unreachable?: boolean }) {
-  const input = useRef<HTMLInputElement>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (busy) return;
-    setBusy(true);
-    setError('');
-    const field = input.current!;
-    const code = field.value;
-    field.value = '';
-    try {
-      await join(parseCode(code));
-    } catch (error) {
-      setBusy(false);
-      setError((error as Error).message);
-      field.focus();
+function attach() {
+  const port = chrome.runtime.connect({ name: 'workspace' });
+  post = channel(port, text => {
+    const message = JSON.parse(text);
+    if (message.offline) return offline(message.offline, message.name);
+    if (message.state) tabs.update(message.state);
+    if (message.ready) {
+      online = true;
+      document.getElementById('root')!.hidden = false;
+      bar.render(<Bar />);
+      if (mounted) void refreshWorkspace();
+      else {
+        mounted = true;
+        mount(root);
+      }
+    } else if (message.push) {
+      for (const listener of listeners) listener(message.push);
+    } else if (message.id) {
+      const request = pending.get(message.id);
+      pending.delete(message.id);
+      if (message.error) request?.reject(new Error(message.error));
+      else request?.resolve(message.result);
     }
-  }
-
-  return (
-    <Card title={unreachable ? 'Cannot reach Arkride desktop' : 'Connect to Arkride desktop'}>
-      <p className="faint" id="instructions">
-        Open <strong>Settings → omp</strong> in Arkride on this computer and generate a new pairing code. Keep the desktop app running while you work here.
-      </p>
-      <form onSubmit={submit} autoComplete="off">
-        <label htmlFor="code">Pairing code</label>
-        <input id="code" ref={input} type="password" autoComplete="off" required autoFocus readOnly={busy} aria-describedby="instructions expiry" placeholder="Paste your code" />
-        <span id="expiry" className="faint">
-          Each code works once and expires in two minutes.
-        </span>
-        {error && (
-          <p role="alert" className="error-text">
-            {error}
-          </p>
-        )}
-        <button className="primary" disabled={busy}>
-          {busy ? 'Connecting…' : 'Connect'}
-        </button>
-        {unreachable && (
-          <button type="button" disabled={busy} onClick={() => location.reload()}>
-            Retry without a code
-          </button>
-        )}
-      </form>
-    </Card>
-  );
+  });
+  port.onDisconnect.addListener(() => {
+    offline('Reconnecting to the browser…', '');
+    setTimeout(attach, 1000);
+  });
 }
-
-async function start() {
-  await tools.init();
-  const desktop = await savedDesktop();
-  if (await outdated()) root.render(<Restart desktop={desktop} />);
-  else await resume(desktop);
+async function call(method: string, ...args: unknown[]) {
+  if (!online) throw new Error('Disconnected from Arkride desktop.');
+  const id = ++next;
+  const message = { id, method, args };
+  const request = Promise.withResolvers<unknown>();
+  post(message);
+  pending.set(id, request);
+  return request.promise;
 }
-
-async function resume(desktop: Desktop | undefined) {
-  if (!desktop) return root.render(<Pairing />);
-  root.render(
-    <Card title="Connecting…">
-      <p className="faint" role="status">
-        Joining Arkride on this computer.
-      </p>
-    </Card>,
-  );
-  try {
-    await join(desktop);
-  } catch (error) {
-    if (!(error instanceof RejectedError)) return root.render(<Pairing unreachable />);
-    await chrome.storage.session.remove('desktop');
-    root.render(<Pairing />);
-  }
-}
-
-void start();
+window.arkride = { browser: tabs.browser, call: call as Bridge['call'], onPush: listener => listeners.add(listener) };
+attach();

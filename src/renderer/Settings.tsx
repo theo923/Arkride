@@ -9,6 +9,7 @@ import { Icon } from './Icon.tsx';
 import { McpSettings } from './McpSettings.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
 import { WEB, WINDOWS } from './platform.ts';
+import { ProviderSetup } from './NasSetup.tsx';
 import { errorText, loadModels, loadWebui, set, showWebui, useStore } from './store.ts';
 import { WorkplaceChoice } from './WorkplaceChoice.tsx';
 
@@ -435,15 +436,7 @@ export function Settings() {
         <div className="settings-body">
           <div {...panel('omp', tab)}>
             {window.arkride.browserAccess && tab === 'omp' && <BrowserAccess access={window.arkride.browserAccess} />}
-            {!WEB && (
-              <>
-                <label className="check">
-                  <input type="checkbox" checked={settings.updateExtension !== false} onChange={event => setSettings({ ...settings, updateExtension: event.target.checked })} />
-                  Update the browser extension with Arkride
-                </label>
-                <p className="faint">After an update, open side panels load the new version and reconnect by themselves. When off, they need a new code.</p>
-              </>
-            )}
+            {WEB && tab === 'omp' && <ProviderSetup />}
             <label>
               Path to {!WEB && WINDOWS ? 'omp.exe' : 'omp'}
               <input type="text" placeholder="Found automatically" value={settings.ompPath} onChange={event => setSettings({ ...settings, ompPath: event.target.value.trim() })} />

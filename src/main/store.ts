@@ -3,7 +3,7 @@ import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import type { Project, Settings } from '../shared/types.ts';
 import { clampReportMinutes, clampTokenCheck, clampWorkers, DEFAULT_WORKERS, WORKER_TOKEN_CHECK } from '../shared/limits.ts';
 import type { ArchivedProject } from './archive.ts';
-import type { Handover } from './browserBridge.ts';
+import type { BrowserAccess } from '../shared/browser.ts';
 import { adoptStoreFile, dropWebuiModels, migrateWorkers } from './migrate.ts';
 import { appendLog, createSecret, loadSaved } from './persist.ts';
 import { finishWork } from './openItems.ts';
@@ -16,8 +16,8 @@ interface Saved {
   settings: Settings;
   /** Open WebUI API key, encrypted for this user account. */
   webuiKey: string;
-  /** Left by the build before an update, for the next start to take. */
-  browserHandover?: Handover;
+  /** Desktop-only profile approvals, never included in a workspace snapshot. */
+  browserAccess?: BrowserAccess;
   /** The user was told that closing the window leaves work running. */
   toldAboutTray?: boolean;
   /** Where the user left the companion's window. */
@@ -35,7 +35,6 @@ const EMPTY: Saved = {
     progressReportMinutes: 0,
     showProgressBars: true,
     desktopNotifications: true,
-    updateExtension: true,
     defaults: { planner: { model: '', thinking: '' }, workers: [], approval: 'yolo' },
     webui: { url: '', model: '', toolIds: [], knowledgeIds: [], webSearch: false, approval: 'ask' },
   },
@@ -65,7 +64,8 @@ export class Store {
     this.data.settings.progressReportMinutes = clampReportMinutes(this.data.settings.progressReportMinutes);
     this.data.settings.showProgressBars = this.data.settings.showProgressBars !== false;
     this.data.settings.desktopNotifications = this.data.settings.desktopNotifications !== false;
-    this.data.settings.updateExtension = this.data.settings.updateExtension !== false;
+    Reflect.deleteProperty(this.data, 'browserHandover');
+    Reflect.deleteProperty(this.data.settings, 'updateExtension');
     for (const saved of [this.data.settings.defaults, ...this.data.sessions, ...this.data.archived.flatMap(entry => entry.sessions)]) {
       migrateWorkers(saved);
       dropWebuiModels(saved);

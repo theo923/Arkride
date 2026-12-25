@@ -1,26 +1,14 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { Icon } from '../renderer/Icon.tsx';
-import { controlOn, setControl, subscribe } from './tools.ts';
 
 /** Above the workspace: the tab the agent acts on by default, and whether it may. */
 export function Bar() {
+  const { subscribe, controlOn, setControl, tabs } = window.arkride.browser!;
   const on = useSyncExternalStore(subscribe, controlOn);
-  const [title, setTitle] = useState('');
+  const title = useSyncExternalStore(subscribe, tabs).find(tab => tab.current)?.title;
   const [inTab, setInTab] = useState(true);
-
   useEffect(() => {
-    const read = async () => {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      setTitle(tab?.title || tab?.url || '');
-    };
-    void read();
     void chrome.tabs.getCurrent().then(tab => setInTab(!!tab));
-    chrome.tabs.onActivated.addListener(read);
-    chrome.tabs.onUpdated.addListener(read);
-    return () => {
-      chrome.tabs.onActivated.removeListener(read);
-      chrome.tabs.onUpdated.removeListener(read);
-    };
   }, []);
 
   return (

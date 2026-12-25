@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
-import type { CompanionActivity, CompanionBridge, CompanionMood, CompanionState } from '../shared/companion.ts';
-import { pickVariant, SCENES, VARIANTS, type Variant } from './companionVariants.ts';
+import type { CompanionActivity, CompanionBridge, CompanionMood, CompanionRow, CompanionState } from '../shared/companion.ts';
+import { companionScene, companionWorkers, pickVariant, SCENES, VARIANTS, type Variant } from './companionVariants.ts';
 
 declare global {
   interface Window {
@@ -39,7 +39,7 @@ function preview(): CompanionState {
     activity: mood === 'running' ? ((scene ?? query.get('activity') ?? 'thinking') as CompanionActivity) : undefined,
     title: idle ? '' : (query.get('title') ?? 'Add a companion to the desktop'),
     detail: idle ? '' : (query.get('detail') ?? 'Running npm test'),
-    workers: Number(query.get('workers') ?? 0),
+    workers: Number(query.get('workers') ?? (scene === 'multiWorker' || scene === 'multiSessionWorkers' ? 3 : 0)),
     others: Number(query.get('others') ?? 0),
     progress: progress === null ? undefined : Number(progress),
   };
@@ -123,12 +123,14 @@ function Desktop() {
   const [state, setState] = useState<CompanionState>(() => (window.companion ? { mood: 'idle', title: '', detail: '', workers: 0, others: 0 } : preview()));
   // What the bubble last said, kept while it fades out.
   const [said, setSaid] = useState(state);
+  const [expanded, setExpanded] = useState(false);
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
 
   useEffect(() => {
     window.companion?.onState(next => {
       setState(next);
       if (next.mood !== 'idle') setSaid(next);
+      if (next.mood === 'idle' || !next.sessions?.length) setExpanded(false);
     });
     window.companion?.ready();
   }, []);
@@ -141,7 +143,7 @@ function Desktop() {
       last = next;
       window.companion?.hover(next);
     };
-    const moved = (event: MouseEvent) => set(event.target instanceof Element && event.target.closest('button') !== null);
+    const moved = (event: MouseEvent) => set(event.target instanceof Element && event.target.closest('button, .sessions') !== null);
     const left = () => set(false);
     document.addEventListener('mousemove', moved);
     document.documentElement.addEventListener('mouseleave', left);
@@ -173,7 +175,8 @@ function Desktop() {
     if (from && !from.moved) window.companion?.open();
   }
 
-  const scene = state.mood === 'running' ? (state.activity ?? 'thinking') : state.mood;
+  const fixed = pinned();
+  const scene = fixed?.scene ?? companionScene(state);
   const talking = state.mood !== 'idle';
 
   return (
@@ -181,38 +184,28 @@ function Desktop() {
       className="companion"
       onContextMenu={event => {
         event.preventDefault();
-        if (event.target instanceof Element && event.target.closest('button')) window.companion?.menu();
+        if (event.target instanceof Element && event.target.closest('button, .sessions')) window.companion?.menu();
       }}
     >
-      <button type="button" className={talking ? 'bubble on' : 'bubble'} data-mood={said.mood} onClick={() => window.companion?.open()} tabIndex={talking ? 0 : -1} aria-hidden={!talking}>
-        <span className="head">
-          <span className="dot" />
-          <span className="title">{said.title}</span>
-          {said.others > 0 && (
-            <span className="others" title={`${said.others} more at work or waiting`}>
-              +{said.others}
-            </span>
-          )}
-        </span>
-        <span className="detail">{said.detail}</span>
-        {said.progress !== undefined ? (
-          <span className="bar">
-            <span style={{ transform: `scaleX(${Math.max(0, Math.min(100, said.progress)) / 100})` }} />
-          </span>
-        ) : (
-          said.mood === 'running' && (
-            <span className="bar unknown">
-              <span />
-            </span>
-          )
-        )}
+      <button
+        type="button"
+        className={talking ? 'bubble on' : 'bubble'}
+        data-mood={said.mood}
+        hidden={expanded}
+        onClick={() => setExpanded(true)}
+        disabled={!talking || !state.sessions?.length}
+        aria-hidden={!talking}
+        title="Show all sessions"
+      >
+        <Summary row={said} others={said.others} />
       </button>
 
-      <Creature scene={scene} drones={state.mood === 'running' ? Math.min(state.workers, MAX_DRONES) : 0} fixed={pinned()?.variant} />
+      <Creature scene={scene} drones={state.mood === 'running' ? Math.min(companionWorkers(state), MAX_DRONES) : 0} fixed={fixed?.variant} />
 
       <button
         type="button"
         className="creature"
+        hidden={expanded}
         aria-label="Open Arkride"
         onPointerDown={press}
         onPointerMove={move}
@@ -221,7 +214,117 @@ function Desktop() {
         // Keyboard activation only; the pointer is handled above.
         onClick={event => event.detail === 0 && window.companion?.open()}
       />
+      {expanded && state.sessions && <Sessions rows={state.sessions} collapse={() => setExpanded(false)} />}
     </main>
+  );
+}
+
+function Summary({ row, others = 0 }: { row: CompanionRow | CompanionState; others?: number }) {
+  return (
+    <>
+      <span className="head">
+        <span className="dot" />
+        <span className="title">{row.title}</span>
+        {row.progress !== undefined && <span className="percent">{row.progress}%</span>}
+        {others > 0 && <span className="others">+{others}</span>}
+      </span>
+      <span className="detail">{row.detail}</span>
+      {row.progress !== undefined ? (
+        <span className="bar">
+          <span style={{ transform: `scaleX(${Math.max(0, Math.min(100, row.progress)) / 100})` }} />
+        </span>
+      ) : (
+        row.mood === 'running' && (
+          <span className="bar unknown">
+            <span />
+          </span>
+        )
+      )}
+    </>
+  );
+}
+
+function Sessions({ rows, collapse }: { rows: CompanionRow[]; collapse: () => void }) {
+  const [id, select] = useState<string>();
+  const selected = rows.find(row => row.id === id);
+  if (id !== undefined && !selected) select(undefined);
+
+  return (
+    <section
+      className="sessions"
+      aria-label="Session progress"
+      onKeyDown={event => {
+        if (event.key !== 'Escape') return;
+        if (selected) select(undefined);
+        else collapse();
+      }}
+    >
+      <header>
+        {selected ? (
+          <button type="button" onClick={() => select(undefined)}>
+            Back
+          </button>
+        ) : (
+          <strong>Sessions ({rows.length})</strong>
+        )}
+        <button type="button" onClick={collapse}>
+          Collapse
+        </button>
+      </header>
+      <div className="session-scroll" hidden={!!selected}>
+        {rows.map(row => (
+          <button type="button" className="session-row" key={row.id} data-mood={row.mood} onClick={() => select(row.id)}>
+            <Summary row={row} />
+            {row.workerDetails.map((worker, index) => (
+              <span className="worker" key={index}>
+                {worker}
+              </span>
+            ))}
+            <span className="session-links">
+              {row.verify.length > 0 && <span>Verify {row.verify.length}</span>}
+              {row.todos.length > 0 && <span>To-do {row.todos.length}</span>}
+              {row.suggestions.length > 0 && <span>Suggestions {row.suggestions.length}</span>}
+              {row.report && <span>Report</span>}
+              <span>Details ›</span>
+            </span>
+          </button>
+        ))}
+      </div>
+      {selected && (
+        <>
+          <div className="session-scroll session-details" data-mood={selected.mood} tabIndex={0}>
+            <Summary row={selected} />
+            <Items label="Verify" items={selected.verify} />
+            <Items label="To-dos" items={selected.todos} />
+            <Items label="Suggestions" items={selected.suggestions} />
+            <Items label="Workers" items={selected.workerDetails} />
+            {selected.report && (
+              <>
+                <h3>Progress report</h3>
+                {selected.report}
+              </>
+            )}
+          </div>
+          <button type="button" className="open-session" onClick={() => window.companion?.open(selected.id)}>
+            Open in Arkride
+          </button>
+        </>
+      )}
+    </section>
+  );
+}
+
+function Items({ label, items }: { label: string; items: string[] }) {
+  if (!items.length) return null;
+  return (
+    <>
+      <h3>{label}</h3>
+      <ul>
+        {items.map((item, index) => (
+          <li key={index}>{item}</li>
+        ))}
+      </ul>
+    </>
   );
 }
 
@@ -232,7 +335,7 @@ function Gallery() {
       {SCENES.flatMap(scene =>
         VARIANTS[scene]!.map(variant => (
           <figure key={variant.name} data-variant={variant.name}>
-            <Creature scene={scene} drones={scene === 'delegating' ? 3 : 0} fixed={variant} />
+            <Creature scene={scene} drones={scene === 'delegating' || scene === 'multiWorker' || scene === 'multiSessionWorkers' ? 3 : 0} fixed={variant} />
             <figcaption>
               {scene} / {variant.name}
             </figcaption>
@@ -252,11 +355,44 @@ const CONFETTI = Array.from({ length: 16 }, (_, i) => {
   return { x, y, style: { '--x': `${130 - x}px`, '--y': `${96 - y}px` } as CSSProperties };
 });
 
+function Teammate({ side }: { side: 'L' | 'R' }) {
+  const left = side === 'L';
+  return (
+    <g className={left ? 'mate-gold' : 'mate-mint'} transform={left ? 'translate(42 100)' : 'translate(218 100)'}>
+      <g data-part={`mate${side}`}>
+        <path className="solid" d={left ? 'M0-11l-5-10' : 'M0-11l5-10'} />
+        {left ? <circle className="bulb" cx="-5" cy="-22" r="3" /> : <path className="eye" d="M5-26l4 4-4 4-4-4z" />}
+        <rect className="solid" x="-11" y="15" width="8" height="10" rx="4" />
+        <rect className="solid" x="3" y="15" width="8" height="10" rx="4" />
+        <ellipse className="solid" cx={left ? -17 : 17} cy="9" rx="4" ry="5" />
+        <rect className="shell" x="-17" y="-14" width="34" height="34" rx={left ? 17 : 11} />
+        <path className="shine" d="M-12-5q2-5 8-6" />
+        <rect className="face" x="-13" y="-7" width="26" height="17" rx="8" />
+        <g data-part={`mateEyes${side}`}>
+          {left ? (
+            <path className="stroke" d="M-7 2q2-6 5 0M4 2q2-6 5 0" />
+          ) : (
+            <>
+              <ellipse className="eye" cx="-6" cy="0" rx="2" ry="3" />
+              <ellipse className="eye" cx="4" cy="0" rx="2" ry="3" />
+            </>
+          )}
+        </g>
+        <path className="stroke" d="M-2 5q2 2 4 0" />
+        <g data-part={`mateHand${side}`}>
+          <rect className="solid" x={left ? 13 : -21} y="-1" width="8" height="11" rx="4" />
+        </g>
+      </g>
+    </g>
+  );
+}
+
 function Creature({ scene, drones, fixed }: { scene: string; drones: number; fixed: Variant | undefined }) {
   const svg = useRef<SVGSVGElement>(null);
   const [play, next] = useVariants(scene, fixed);
   usePlayer(svg, play, next);
   const on = (name: string) => (play.scene === name ? 'prop on' : 'prop');
+  const team = play.scene === 'multiWorker' || play.scene === 'multiSession' || play.scene === 'multiSessionWorkers';
   return (
     <svg ref={svg} className="stage" viewBox="0 0 260 150" aria-hidden="true" data-scene={play.scene} data-playing={play.variant.name}>
       <ellipse data-part="shadow" className="shadow" cx="130" cy="142" rx="30" ry="4.5" />
@@ -457,7 +593,14 @@ function Creature({ scene, drones, fixed }: { scene: string; drones: number; fix
         </g>
       </g>
 
-      <g className={on('idle')}>
+      {team && (
+        <>
+          <Teammate side="L" />
+          <Teammate side="R" />
+        </>
+      )}
+
+      <g className={team ? 'prop on' : on('idle')}>
         {[1, 2, 3].map(i => (
           <text key={i} data-part={`z${i}`} className="z hidden" x={150 + i * 12} y={72 - i * 14} fontSize={9 + i * 3}>
             z
@@ -480,25 +623,30 @@ function Creature({ scene, drones, fixed }: { scene: string; drones: number; fix
         </g>
       </g>
 
-      {Array.from({ length: drones }, (_, i) => {
-        const angle = (i / drones) * Math.PI * 2;
-        const style = {
-          '--x': `${Math.round(Math.cos(angle) * 82)}px`,
-          '--y': `${Math.round(Math.sin(angle) * 36)}px`,
-          animationDelay: `${(-DRONE_SECONDS * i) / drones}s`,
-        } as CSSProperties;
-        return (
-          <g key={i} data-part="swarm">
-            <g transform="translate(130 86)">
-              <g className="drone" style={style}>
-                <path className="print" d="M-8-9H8M0-9v3" />
-                <circle className="solid" r="7" />
-                <circle className="eye" r="2.5" />
+      {/* Compress the orbit above the team, not the drones themselves. */}
+      <g transform={team ? 'translate(130 24) scale(.45 .24) translate(-130 -86)' : undefined}>
+        {Array.from({ length: drones }, (_, i) => {
+          const angle = (i / drones) * Math.PI * 2;
+          const style = {
+            '--x': `${Math.round(Math.cos(angle) * 82)}px`,
+            '--y': `${Math.round(Math.sin(angle) * 36)}px`,
+            animationDelay: `${(-DRONE_SECONDS * i) / drones}s`,
+          } as CSSProperties;
+          return (
+            <g key={i} data-part="swarm">
+              <g transform="translate(130 86)">
+                <g className="drone" style={style}>
+                  <g transform={team ? 'scale(1.3 2.44)' : undefined}>
+                    <path className="print" d="M-8-9H8M0-9v3" />
+                    <circle className="solid" r="7" />
+                    <circle className="eye" r="2.5" />
+                  </g>
+                </g>
               </g>
             </g>
-          </g>
-        );
-      })}
+          );
+        })}
+      </g>
     </svg>
   );
 }

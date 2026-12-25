@@ -78,18 +78,18 @@ The extension needs Chrome or Edge 120 or later on the same computer as Arkride.
 
 1. Run `npm run build` (already done if you ran `npm start`). The extension is written to `dist/extension`.
 2. Open `chrome://extensions` or `edge://extensions`, turn on Developer mode, choose **Load unpacked** and select `dist/extension`.
-3. In Arkride, open **Settings → omp** and generate a pairing code.
-4. Click the Arkride toolbar icon to open the side panel and paste the code. A code works once and expires after two minutes.
+3. In Arkride desktop, choose **Settings → omp → Enable browser access**. This registers a local connector for Chrome and Edge under your user account.
+4. Open the Arkride toolbar panel. Match its profile ID in desktop Settings and choose **Approve profile**. Use **Retry now** if the panel is still waiting. Repeat for each profile you want to use.
 
-A paired panel has full access to your Arkride workspace. **Page control is off by default.** Turn it on with the **Page control** switch at the top of the panel to let the orchestrator see and operate your open tabs; the choice is remembered. Pages the agent reads can contain hostile instructions, so turn it off when you do not need it.
+Approved profiles have full workspace access and share open tab titles and addresses with Arkride, even when the panel is closed. Select a profile in Settings for the desktop composer and untargeted browser actions. **Page control** is separate and off by default. Turn it on in Settings or the panel to let the orchestrator read and operate pages. This choice is remembered; turn it off when you do not need it. Pages can contain hostile instructions.
 
-To point the orchestrator at a page, click the tab button in the message box, which attaches the tab you are looking at, or pick any open tab from the **+** menu. The message then carries each attached tab's id, title and address. The agent can open it only while **Page control** is on; the message box offers to turn it on. Workers cannot use tabs, so their message boxes do not offer them.
+In either composer, use **+** to pin multiple tabs from different windows. The tab button follows the active tab (off by default on desktop). Remove a chip to detach it. Each message includes the attached tabs' IDs, titles and addresses. A closed tab is not redirected to another page. Workers cannot use browser tabs.
 
 The agent can read pages, click, type, press keys, scroll, pick from dropdowns, answer a page's dialogs and take screenshots, and it can open, show, reload, go back in and close tabs. It cannot upload files or run scripts in a page, and it reaches the content of an embedded frame only by position, from a screenshot.
 
-When the desktop app updates itself, open panels load the new version from `dist/extension` and reconnect without a new code. Turn this off with **Update the browser extension with Arkride** in **Settings → omp**. If an update changes the extension's manifest or service worker, the panel asks you to restart the extension, with one button.
+Profiles reconnect after browser or desktop restarts. Reload an older unpacked extension once from the extensions page to grant the new **Native Messaging** and **alarms** permissions. A browser restart invalidates old tab IDs. Reattach those tabs before using them. Interrupted actions are not replayed.
 
-Access lasts until you choose **Stop access** or Arkride closes. An update carries it over: Arkride saves the port and hashes of the panels' tokens, and the new version accepts them if it starts within ten minutes. Never share a code. The extension asks for the `debugger`, `tabs`, `scripting`, `storage` and `sidePanel` permissions and access to all URLs.
+Choose **Revoke** to forget a profile or **Stop access** to forget all approvals and stop the listener. The extension also uses `debugger`, `tabs`, `scripting`, `storage`, `sidePanel` and access to all URLs.
 
 ## Orbit on your iPhone
 
@@ -112,7 +112,7 @@ Arkride must be running. Turning the setting off or quitting disconnects the pho
 
 What Arkride desktop does:
 
-- **Local listeners.** There are two, each on `127.0.0.1` on a random port. The browser bridge starts when you pair, accepts only the extension's origin, and requires a random token. The Orbit bridge runs while **Let Orbit use these sessions** is on, refuses web pages, and requires a random token that changes at every start. Arkride keeps it in `orbit.json` in its data folder, so any program running as you can read it and control your sessions, start new ones with any permissions and finalize their changes into your projects. It gives out project names, transcripts and changes, but no settings, credentials or account identities. Orbit itself decides what reaches your phone.
+- **Local listeners.** There are two, each on `127.0.0.1` on a random port. The browser bridge runs while browser access is enabled, checks the extension origin and requires both a fresh local discovery token and an approved profile secret. The Orbit bridge runs while **Let Orbit use these sessions** is on, refuses web pages, and requires a random token that changes at every start. Arkride keeps it in `orbit.json` in its data folder, so any program running as you can read it and control your sessions, start new ones with any permissions and finalize their changes into your projects. It gives out project names, transcripts and changes, but no settings, credentials or account identities. Orbit itself decides what reaches your phone.
 - **Network.** Arkride's own request code contacts one kind of remote server: the Open WebUI address you configure, if you do. Redirects are refused. Links you click open in your default browser. The app window's content security policy blocks network requests from the page.
 - **Credentials.** Model provider credentials stay with omp. Arkride asks omp which accounts exist in order to show and select them. An Open WebUI API key is encrypted with Electron's `safeStorage`.
 - **Isolation.** The window runs sandboxed with context isolation.

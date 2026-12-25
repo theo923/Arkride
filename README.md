@@ -31,7 +31,7 @@
 - **Any model, per role.** Mix providers and thinking levels.
 - **Usage aware.** Preferred accounts, fallback models and automatic resume.
 - **Your browser.** A Chrome and Edge side panel that can work with your tabs.
-- **Desktop companion.** An optional floating creature that shows what your sessions are doing.
+- **Desktop companion.** Drag the pet to move it, or click it to open Arkride. Click its status to see progress and workers across sessions. Select a session to read verification requests, to-dos, suggestions and the latest progress report. Choose **Open in Arkride** to respond there, or **Collapse** to return to the pet.
 
 ## Quick start
 
@@ -68,7 +68,7 @@ Enable Docker and copy this source tree, including `.dockerignore`, to a folder 
 
 ### Unraid template (no Compose required)
 
-1. Install the [Docker template](unraid/arkride.xml) from the repo:
+1. Search **Apps** for Arkride and verify the repository is `ghcr.io/theo923/arkride`. If it isn't listed in Community Applications, download the [Docker template](unraid/arkride.xml) as `my-arkride.xml` into `config/plugins/dockerMan/templates-user` on the Unraid flash drive using the file manager, or copy it from the source tree:
 
    ```sh
    mkdir -p /boot/config/plugins/dockerMan/templates-user
@@ -76,7 +76,7 @@ Enable Docker and copy this source tree, including `.dockerignore`, to a folder 
    ```
 
 2. Go to **Docker → Add Container → Template → arkride** under user templates. Check the port and both paths, then click **Apply**. The bridge port is published on all host interfaces. Use Compose instead to bind to one private IP. Enable **Autostart** on the Docker tab if desired.
-3. Once the logs show `Arkride HTTPS listening`, run `docker exec Arkride cat /config/arkride/owner-password` in the Unraid terminal. Keep this generated password private. Select **WebUI** from the container menu.
+3. Select **WebUI** from the container menu. In the Unraid file manager, open the private appdata folder mapped to `/config` and read `arkride/setup-code`. Use it once to create an owner password (at least 14 characters). Do not publish the appdata share. Existing owners sign in with their current password.
 
 The GitHub Actions workflow publishes `ghcr.io/theo923/arkride:latest` when changes reach `main` and version tags when they are pushed. After a new image is published, use **Force Update** in Unraid to pull it.
 
@@ -100,10 +100,10 @@ The GitHub Actions workflow publishes `ghcr.io/theo923/arkride:latest` when chan
    docker compose logs -f arkride
    ```
 
-   Once you see `Arkride HTTPS listening`, press Ctrl+C to leave the logs. Read the generated owner password:
+   Once you see `Arkride HTTPS listening`, press Ctrl+C to leave the logs. On a fresh install, read the one-time setup code:
 
    ```sh
-   docker compose exec arkride cat /config/arkride/owner-password
+   docker compose exec arkride cat /config/arkride/setup-code
    ```
 
 To update, replace the source, preserve `.env` and run `docker compose up -d --build` again.
@@ -112,9 +112,11 @@ To update, replace the source, preserve `.env` and run `docker compose up -d --b
 
 Open `https://192.168.1.20:5843` with your IP and port. The initial certificate is self-signed. For a trusted certificate, supply a matching PEM chain and key as `/config/arkride/server.crt` and `server.key`, readable by the configured UID, then restart. With a reverse proxy, use a dedicated HTTPS hostname, forward to HTTPS port 5800, preserve the original Host including any port and enable WebSocket upgrades for `/arkride`.
 
-Enter the owner password. A tab stays signed in for up to 12 hours or until the service restarts. To rotate the password, stop the container, remove only `arkride/owner-password` in the appdata share, then start it and read the new password.
+Create the owner password with the setup code or sign in. A tab stays signed in for up to 12 hours or until the service restarts. To reset the password, stop the container, remove `arkride/owner-hash` (or `arkride/owner-password` on older installations) from private appdata, then restart and use the new setup code.
 
-To connect omp, run `docker exec -it Arkride arkride-login` (Compose: `docker compose exec arkride arkride-login`). Use an API key or device sign-in; localhost callbacks in your browser won't reach the container. Select **Check again**. Choose an existing folder under `/projects` by name or relative path, such as `team/site`.
+Check server readiness in setup. Add an API key or choose GitHub Copilot and follow the device sign-in link. Localhost callbacks on your computer cannot reach the container. Keys are saved in omp; available models indicate discovery, not a successful paid request. You can also add accounts in **Settings → omp**. Choose a worker limit and start Arkride.
+
+Select **Choose a folder** or **Add project**. Browse inside `/projects`, create a folder, or clone an HTTPS repository accessible to the container into a new folder. Select **Open** in the desired folder. Pins and recent folders are saved in this browser. Use **Copy path** for the server path. Check free space and share permissions before uploading. Folder uploads preserve file paths, not empty directories; existing files are never replaced. If a transfer fails, earlier files remain. Select a file to preview text, code, common raster images or PDFs up to 16 MiB, or download it. Files in isolated copies outside `/projects` are not exposed; finalize changes first.
 
 Close the tab to leave work running. Each browser has its own view of the same projects, sessions and provider accounts. The Chrome/Edge extension and Orbit still require Arkride desktop.
 

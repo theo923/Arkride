@@ -3,8 +3,9 @@ import { checkPage, parseArgs } from './args.ts';
 import { parseKey } from './keys.ts';
 import { installPage, type PageApi, type Spot } from './page.ts';
 import { ToolQueue } from './queue.ts';
+import { localId, publicId } from './tabIds.ts';
 
-const OFF = 'Page control is off in the Arkride panel.';
+const OFF = 'Page control is off for this browser profile.';
 const IDLE = 30_000;
 
 const queue = new ToolQueue();
@@ -75,7 +76,6 @@ export async function init() {
     dialogs.set(tabId, `a dialog (${type}): ${JSON.stringify(oneLine(message).slice(0, 1000))}`);
     for (const listener of dialogListeners) listener(tabId);
   });
-  addEventListener('pagehide', detachAll);
   apply((await chrome.storage.local.get('control')).control === true);
 }
 
@@ -104,7 +104,7 @@ function detach(tabId: number) {
 
 /** A dialog can only be answered through the attachment that saw it open. */
 function detachIdle(tabId: number) {
-  if (dialogs.has(tabId)) attached.set(tabId, window.setTimeout(detachIdle, IDLE, tabId));
+  if (dialogs.has(tabId)) attached.set(tabId, self.setTimeout(detachIdle, IDLE, tabId));
   else detach(tabId);
 }
 
@@ -115,7 +115,6 @@ function detachAll() {
 async function attach(tabId: number, signal: AbortSignal) {
   signal.throwIfAborted();
   clearTimeout(attached.get(tabId));
-  // Always asked: Arkride's side panel and full tab share the attachment, and either may have ended it.
   let fresh = true;
   try {
     await chrome.debugger.attach({ tabId }, '1.3');
@@ -123,7 +122,7 @@ async function attach(tabId: number, signal: AbortSignal) {
     if (!/already attached/i.test((error as Error).message)) throw error;
     fresh = false;
   }
-  attached.set(tabId, window.setTimeout(detachIdle, IDLE, tabId));
+  attached.set(tabId, self.setTimeout(detachIdle, IDLE, tabId));
   if (signal.aborted) detach(tabId);
   signal.throwIfAborted();
   if (fresh) {
@@ -181,7 +180,7 @@ async function page<Name extends keyof PageApi>(tabId: number, name: Name, ...ar
 }
 
 async function activeTab() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (tab?.id === undefined) throw new Error('This window has no active tab. Use list and pass a tabId.');
   return tab.id;
 }
@@ -247,27 +246,35 @@ async function screenshot(tabId: number, signal: AbortSignal): Promise<BrowserTo
   }
   // Display scaling and zoom make the picture larger than the positions a click takes.
   const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(data), char => char.charCodeAt(0))]));
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
+  const canvas = new OffscreenCanvas(width, height);
   const context = canvas.getContext('2d')!;
   context.imageSmoothingQuality = 'high';
   context.drawImage(bitmap, 0, 0, width, height);
   bitmap.close();
-  return [{ type: 'image', data: canvas.toDataURL('image/jpeg', 0.8).split(',')[1]!, mimeType: 'image/jpeg' }];
+  const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 });
+  const reader = new FileReader();
+  const encoded = Promise.withResolvers<string>();
+  reader.onload = () => encoded.resolve((reader.result as string).split(',')[1]!);
+  reader.onerror = () => encoded.reject(reader.error);
+  reader.readAsDataURL(blob);
+  return [{ type: 'image', data: await encoded.promise, mimeType: 'image/jpeg' }];
 }
 
 async function list() {
-  const [tabs, [current]] = await Promise.all([chrome.tabs.query({ windowType: 'normal' }), chrome.tabs.query({ active: true, currentWindow: true })]);
+  const [tabs, [current]] = await Promise.all([chrome.tabs.query({ windowType: 'normal' }), chrome.tabs.query({ active: true, lastFocusedWindow: true })]);
   return tabs
-    .map(tab => `${tab.id}${tab.id === current?.id ? ' [current tab]' : tab.active ? ' [active in another window]' : ''} ${JSON.stringify(oneLine(tab.title))} ${tab.url || tab.pendingUrl || ''}`)
+    .filter(tab => tab.id !== undefined)
+    .map(
+      tab =>
+        `${publicId(tab.id!)}${tab.id === current?.id ? ' [current tab]' : tab.active ? ' [active in another window]' : ''} ${JSON.stringify(oneLine(tab.title))} ${tab.url || tab.pendingUrl || ''}`,
+    )
     .join('\n');
 }
 
 /** What the tab came to show, for the result line. */
 async function loaded(tabId: number, signal: AbortSignal) {
   const tab = await waitLoaded(tabId, 15_000, signal);
-  return text(`${tab.status === 'complete' ? 'Loaded' : 'Still loading'} tab ${tabId} ${JSON.stringify(oneLine(tab.title))} ${tab.url || tab.pendingUrl}${dialogNote(tabId)}`);
+  return text(`${tab.status === 'complete' ? 'Loaded' : 'Still loading'} tab ${publicId(tabId)} ${JSON.stringify(oneLine(tab.title))} ${tab.url || tab.pendingUrl}${dialogNote(tabId)}`);
 }
 
 const dialogNote = (tabId: number) => (dialogs.has(tabId) ? `\nThe page shows ${dialogs.get(tabId)}. Answer it with the dialog action.` : '');
@@ -277,19 +284,19 @@ async function act(args: BrowserToolArgs, signal: AbortSignal): Promise<BrowserT
   if (action === 'list') return text(await list());
   if (action === 'open') return loaded((await chrome.tabs.create({ url: args.url!, active: false })).id!, signal);
 
-  const tabId = args.tabId ?? (await activeTab());
+  const tabId = args.tabId === undefined ? await activeTab() : localId(args.tabId);
   const tab = await chrome.tabs.get(tabId);
   signal.throwIfAborted();
   if (action === 'navigate' || action === 'back' || action === 'reload' || action === 'show' || action === 'close') {
     if (tab.url?.startsWith('chrome-extension:')) throw new Error('This tab belongs to an extension. Use open, or list and another tabId.');
     if (action === 'close') {
       await chrome.tabs.remove(tabId);
-      return text(`Closed tab ${tabId} ${JSON.stringify(oneLine(tab.title))}.`);
+      return text(`Closed tab ${publicId(tabId)} ${JSON.stringify(oneLine(tab.title))}.`);
     }
     if (action === 'show') {
       await chrome.tabs.update(tabId, { active: true });
       await chrome.windows.update(tab.windowId, { focused: true });
-      return text(`The user now sees tab ${tabId} ${JSON.stringify(oneLine(tab.title))}.`);
+      return text(`The user now sees tab ${publicId(tabId)} ${JSON.stringify(oneLine(tab.title))}.`);
     }
     if (action === 'navigate') await chrome.tabs.update(tabId, { url: args.url! });
     else if (action === 'back') await chrome.tabs.goBack(tabId);

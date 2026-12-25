@@ -4,7 +4,6 @@ import type * as CompanionRuntime from './companion.ts';
 import { projectFolder, startWeb, webCipher } from './web.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -37,6 +36,8 @@ import { installCommand } from '../shared/types.ts';
 import { readAdvisorFile, saveAdvisorFile, watchdogFiles } from './advisor.ts';
 import type { Background, Work } from './background.ts';
 import { BrowserBridge, dispatch } from './browserBridge.ts';
+import { registerBrowser, withdrawEndpoint } from './nativeBrowser.ts';
+import type { BrowserActionRequest } from '../shared/browser.ts';
 import { OrbitBridge, type OrbitHost } from './orbitBridge.ts';
 import { adoptDataFolder, dropWebuiModels } from './migrate.ts';
 import { readImage } from './image.ts';
@@ -873,11 +874,6 @@ const handlers = {
       void checkForUpdate();
       throw error;
     }
-    if (store.data.settings.updateExtension) {
-      store.data.browserHandover = browser.handOver();
-      // Now: the installer may end this app before it has quit.
-      store.save();
-    }
     app.quit();
   },
   mcpList: (projectId: string | null) => ({ servers: listMcp(mcpFiles(projectId)) }),
@@ -927,14 +923,6 @@ const handlers = {
       commandLists.set(project.path, list);
     }
     return list;
-  },
-  async projectFolders() {
-    if (!web) throw new Error('Use the desktop folder picker.');
-    const entries = await readdir(process.env.ARKRIDE_PROJECTS || '/projects', { withFileTypes: true });
-    return entries
-      .filter(entry => entry.isDirectory())
-      .map(entry => entry.name)
-      .sort();
   },
   async addProject(folder?: string) {
     let path;
@@ -1224,7 +1212,6 @@ const handlers = {
     const progressReportMinutes = clampReportMinutes(settings.progressReportMinutes);
     const showProgressBars = settings.showProgressBars !== false;
     const desktopNotifications = settings.desktopNotifications !== false;
-    const updateExtension = settings.updateExtension !== false;
     const maxWorkers = clampWorkers(settings.maxWorkers);
     const otherLimit = maxWorkers !== store.data.settings.maxWorkers;
     store.data.settings = {
@@ -1234,7 +1221,6 @@ const handlers = {
       progressReportMinutes,
       showProgressBars,
       desktopNotifications,
-      updateExtension,
       orbit: settings.orbit === true,
       companion: settings.companion === true,
       preferredAccounts,
@@ -1294,10 +1280,34 @@ const handlers = {
 
 export type Handlers = typeof handlers;
 
-const browser = new BrowserBridge((method, args) => {
-  if (web && method === 'snapshot') for (const dialog of pendingDialogs()) push({ type: 'dialog', dialog });
-  return dispatch(handlers, method, args);
-}, refreshStaleQuota);
+const browser = new BrowserBridge(
+  (method, args) => {
+    if (web && method === 'snapshot') for (const dialog of pendingDialogs()) push({ type: 'dialog', dialog });
+    return dispatch(handlers, method, args);
+  },
+  refreshStaleQuota,
+  () => {
+    if (window && !window.isDestroyed()) window.webContents.send('browserTabs', browser.state());
+  },
+);
+
+const browserFolder = join(data, 'browser');
+let browserError: string | undefined;
+let startingBrowser: Promise<void> | undefined;
+async function enableBrowser() {
+  const access = store.data.browserAccess ?? { profiles: [] };
+  browserError = undefined;
+  try {
+    const endpoint = await browser.start(access);
+    registerBrowser(browserFolder, endpoint);
+    store.data.browserAccess = access;
+    store.save();
+  } catch (error) {
+    browser.stop();
+    browserError = (error as Error).message;
+    withdrawEndpoint(browserFolder);
+  }
+}
 
 const orbitHost: OrbitHost = {
   sessions: () =>
@@ -1352,12 +1362,27 @@ function registerDesktop() {
     return dispatch(handlers, method, args);
   });
 
-  ipcMain.handle('browserAccess', (event, action: string) => {
+  ipcMain.handle('browserTabs', event => {
     trustDesktop(event);
-    if (action === 'pair' && !quitting) return browser.pair();
-    if (action === 'stop') browser.stop();
-    else if (action !== 'status') throw new Error('Browser access unavailable');
-    return browser.status();
+    return browser.state();
+  });
+  ipcMain.handle('browserAccess', async (event, action: BrowserActionRequest, id: string) => {
+    trustDesktop(event);
+    if (startingBrowser) await startingBrowser;
+    if (quitting) throw new Error('Arkride is closing');
+    if (action === 'enable') {
+      if (!browser.status().enabled) await (startingBrowser = enableBrowser());
+    } else if (action === 'stop') {
+      browser.stop();
+      browserError = undefined;
+      delete store.data.browserAccess;
+      store.save();
+      withdrawEndpoint(browserFolder);
+    } else if (action !== 'status') {
+      browser.manage(action, id);
+      if (action !== 'on' && action !== 'off') store.save();
+    }
+    return { ...browser.status(), error: browserError };
   });
 
   // Not one of the handlers, so the paired browser cannot call it.
@@ -1485,7 +1510,7 @@ async function serve() {
   await store.readWebuiKey();
   if (store.damaged) void ask({ id: randomUUID(), kind: 'warning', buttons: ['OK'], message: 'Arkride could not read its saved data', detail: `The damaged file was kept as:\n${store.damaged}` });
   restoreWorkspaces();
-  const server = startWeb(data, join(__dirname, '../renderer'), browser);
+  const server = startWeb(data, join(__dirname, '../renderer'), browser, () => host.omp);
   const stop = async () => {
     if (quitting) return;
     quitting = true;
@@ -1521,12 +1546,7 @@ else {
         app.quit();
         return;
       }
-      const { browserHandover } = store.data;
-      if (browserHandover) {
-        delete store.data.browserHandover;
-        saver.save();
-        browser.restore(browserHandover).catch(error => appendLog(store.folder, `The browser panels could not be reconnected after the update: ${(error as Error).message}`));
-      }
+      if (store.data.browserAccess) startingBrowser = enableBrowser();
       applyOrbit();
       companion = new companions!.Companion({
         enabled: () => !quitting && !!window && store.data.settings.companion === true,
@@ -1538,6 +1558,11 @@ else {
             needsInput: live.needsInput,
             busy: live.isBusy,
             agents: live.agents,
+            todos: live.todos,
+            requests: live.requests,
+            reports: live.record.reports,
+            openItems: live.record.openItems,
+            suggestions: live.record.suggestions,
           })),
         focused: () => !!window?.isFocused(),
         open(sessionId) {
@@ -1615,6 +1640,13 @@ else {
     app.on('before-quit', event => {
       quitting = true;
       browser.stop();
+      if (store?.data.browserAccess) {
+        try {
+          withdrawEndpoint(browserFolder);
+        } catch (error) {
+          appendLog(data, `Could not remove the browser endpoint: ${(error as Error).message}`);
+        }
+      }
       orbit?.stop();
       companion?.destroy();
       background?.dispose(); // Stopping below is not work finishing.

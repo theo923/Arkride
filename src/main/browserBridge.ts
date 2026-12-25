@@ -3,19 +3,13 @@ import { once } from 'node:events';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
-import manifest from '../extension/manifest.json' with { type: 'json' };
-import { BROWSER_MAX_REQUEST_BYTES, type BrowserToolArgs, type BrowserToolContent, HANDOVER_MS } from '../shared/browser.ts';
+import { origin } from './nativeBrowser.ts';
+import { BROWSER_MAX_REQUEST_BYTES, type BrowserToolArgs, type BrowserToolContent, type BrowserAccess, type BrowserStatus, type Endpoint, type Profile, type TabState } from '../shared/browser.ts';
 import type { Push } from '../shared/types.ts';
-import type { BrowserStatus } from './preload.ts';
-
-// Chromium encodes each nibble of the first 128 bits as a letter from a to p.
-const digest = createHash('sha256').update(Buffer.from(manifest.key, 'base64')).digest('hex');
-const origin = 'chrome-extension://' + digest.slice(0, 32).replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
 const host = '127.0.0.1';
 const maxQueuedBytes = 64 * 1024 * 1024;
 const authTimeout = 5000;
 const toolTimeout = 60_000;
-const maxResumeTokens = 8;
 
 type Call = (method: string, args: unknown[]) => unknown;
 
@@ -35,22 +29,19 @@ function send(socket: WebSocket, text: string) {
 }
 
 const newToken = () => randomBytes(32).toString('base64url');
-const hashOf = (token: string) => createHash('sha256').update(token).digest('base64url');
 /** Both are 43 ASCII characters. */
 const sameToken = (a: string, b: string) => timingSafeEqual(Buffer.from(a), Buffer.from(b));
+
+function isTab(value: unknown) {
+  const tab = value as Partial<TabState['tabs'][number]> | null;
+  return Number.isSafeInteger(tab?.id) && typeof tab?.title === 'string' && typeof tab.url === 'string' && typeof tab.current === 'boolean';
+}
 
 function isContent(value: unknown): value is BrowserToolContent[] {
   return (
     Array.isArray(value) &&
     value.every(block => (block?.type === 'text' && typeof block.text === 'string') || (block?.type === 'image' && typeof block.data === 'string' && typeof block.mimeType === 'string'))
   );
-}
-
-/** Lets the paired panels come back after an update. Holds hashes, so whoever reads it cannot connect with it. */
-export interface Handover {
-  port: number;
-  resume: string[];
-  expiresAt: number;
 }
 
 interface PendingTool {
@@ -64,16 +55,18 @@ export class BrowserBridge {
   #onConnect: () => void;
   #server?: Server;
   #ws = new WebSocketServer({ noServer: true, maxPayload: BROWSER_MAX_REQUEST_BYTES, perMessageDeflate: false });
-  /** The client used last comes last. */
   #paired = new Set<WebSocket>();
-  /** Hashes of the tokens that let a paired panel connect again, until access is stopped. Oldest first. The tokens are never kept. */
-  #resume = new Set<string>();
+  #subscribers = new Set<WebSocket>();
+  #workers = new Map<string, { socket: WebSocket; state: TabState }>();
+  #requests = new Map<string, { profile: Profile; expires: number }>();
+  #access: BrowserAccess = { profiles: [] };
+  #endpoint?: Endpoint;
+  #changed: () => void;
   #tools = new Map<number, PendingTool>();
   #lastTool = 0;
-  #pending?: { token: string; expiresAt: number; timer: NodeJS.Timeout };
-  #port = 0;
 
-  constructor(call: Call, onConnect: () => void) {
+  constructor(call: Call, onConnect: () => void, changed: () => void = () => {}) {
+    this.#changed = changed;
     this.#call = call;
     this.#onConnect = onConnect;
   }
@@ -82,14 +75,49 @@ export class BrowserBridge {
     return this.#paired.size;
   }
 
-  status(): BrowserStatus {
-    const pending = this.#pending;
-    if (!pending || pending.expiresAt <= Date.now()) return { connected: this.connected };
-    return { connected: this.connected, code: `${this.#port}:${pending.token}`, expiresAt: pending.expiresAt };
+  state(): TabState {
+    return this.#workers.get(this.#access.selected ?? '')?.state ?? { profile: '', tabs: [], control: false };
   }
 
-  /** Port 0 takes any free one. */
-  async #listen(port: number) {
+  status(): BrowserStatus {
+    for (const [key, request] of this.#requests) if (request.expires <= Date.now()) this.#requests.delete(key);
+    return { ...this.#access, enabled: !!this.#endpoint, online: [...this.#workers.keys()], requests: Array.from(this.#requests.values(), r => r.profile), control: this.state().control };
+  }
+
+  manage(action: 'approve' | 'revoke' | 'select' | 'on' | 'off', id: string) {
+    const { profiles, selected } = this.#access;
+    if (action === 'approve') {
+      const request = this.#requests.get(id);
+      if (!request || request.expires <= Date.now()) throw new Error('Request expired. Retry in the browser.');
+      this.#requests.delete(id);
+      profiles.push(request.profile);
+      this.#access.selected ??= id;
+    } else {
+      const index = profiles.findIndex(p => p.id === id);
+      if (index < 0) throw new Error('Unknown browser profile');
+      if (action === 'select') this.#access.selected = id;
+      else if (action === 'revoke') {
+        profiles.splice(index, 1);
+        if (selected === id) delete this.#access.selected;
+        const worker = this.#workers.get(id);
+        this.#workers.delete(id);
+        if (worker) {
+          this.#paired.delete(worker.socket);
+          this.#subscribers.delete(worker.socket);
+          worker.socket.close(1008);
+        }
+      } else if (action === 'on' || action === 'off') {
+        const worker = this.#workers.get(id);
+        if (!worker || selected !== id) throw new Error('The selected browser changed or disconnected.');
+        send(worker.socket, JSON.stringify({ control: action === 'on' }));
+      } else throw new Error('Unknown browser action');
+    }
+    this.#changed();
+  }
+
+  async start(access: BrowserAccess): Promise<Endpoint> {
+    if (this.#server) throw new Error('Browser access already started');
+    this.#access = access;
     const server = createServer((_request, response) => response.writeHead(404, { Connection: 'close' }).end());
     this.#server = server;
     server.maxConnections = 16;
@@ -99,7 +127,13 @@ export class BrowserBridge {
       socket.once('upgradeAccepted', () => clearTimeout(timer));
     });
     server.on('upgrade', (request, socket, head) => {
-      if (server !== this.#server || request.url !== '/arkride' || request.headers.host !== `${host}:${this.#port}` || request.headers.origin !== origin || this.#ws.clients.size - this.connected >= 4)
+      if (
+        server !== this.#server ||
+        request.url !== '/arkride' ||
+        request.headers.host !== `${host}:${this.#endpoint?.port}` ||
+        request.headers.origin !== origin ||
+        this.#ws.clients.size - this.connected >= 4
+      )
         return socket.destroy();
       this.#ws.handleUpgrade(request, socket, head, client => {
         socket.emit('upgradeAccepted');
@@ -109,75 +143,28 @@ export class BrowserBridge {
     server.on('error', () => {
       if (this.#server === server) this.stop();
     });
-    server.listen(port, host);
+    server.listen(0, host);
     await once(server, 'listening');
     const address = server.address();
     if (server !== this.#server || !address || typeof address === 'string') {
       server.close();
-      throw new Error('Pairing cancelled');
+      throw new Error('Browser access cancelled');
     }
-    this.#port = address.port;
-  }
-
-  /** Before quitting for an update: tells the panels to wait for the new build, which gets the result. */
-  handOver(): Handover | undefined {
-    if (!this.#resume.size) return undefined;
-    for (const socket of this.#paired) send(socket, JSON.stringify({ updating: true }));
-    return { port: this.#port, resume: [...this.#resume], expiresAt: Date.now() + HANDOVER_MS };
-  }
-
-  /** Lets the panels of the build before the update connect again. Rejects when the port is taken by now. */
-  async restore({ port, resume, expiresAt }: Handover) {
-    if (expiresAt <= Date.now()) return;
-    // Known before the first panel can ask.
-    this.#resume = new Set(resume);
-    await this.#listen(port);
-  }
-
-  async pair() {
-    if (!this.#server) await this.#listen(0);
-    if (!this.#port) throw new Error('Pairing already in progress');
-    this.#clearCode();
-    this.#pending = {
-      token: newToken(),
-      expiresAt: Date.now() + 120_000,
-      timer: setTimeout(() => {
-        this.#clearCode();
-        if (!this.#resume.size) this.stop();
-      }, 120_000),
-    };
-    return this.status();
-  }
-
-  #clearCode() {
-    clearTimeout(this.#pending?.timer);
-    this.#pending = undefined;
-  }
-
-  /** The token to resume with, when `token` is the pending code or an earlier resume token. */
-  #authenticate(token: unknown) {
-    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
-    if (this.#resume.has(hashOf(token))) return token;
-    const pending = this.#pending;
-    if (!pending || pending.expiresAt <= Date.now() || !sameToken(token, pending.token)) return null;
-    this.#clearCode();
-    const resume = newToken();
-    this.#resume.add(hashOf(resume));
-    if (this.#resume.size > maxResumeTokens) {
-      const [oldest] = this.#resume;
-      this.#resume.delete(oldest!);
-    }
-    return resume;
+    this.#endpoint = { port: address.port, token: newToken(), proof: newToken() };
+    return this.#endpoint;
   }
 
   stop() {
-    this.#clearCode();
-    this.#resume.clear();
+    this.#endpoint = undefined;
+    this.#access = { profiles: [] };
+    this.#requests.clear();
+    this.#workers.clear();
     this.#paired.clear();
+    this.#subscribers.clear();
+    this.#changed();
     this.#server?.close();
     this.#server?.closeAllConnections();
     this.#server = undefined;
-    this.#port = 0;
     for (const socket of this.#ws.clients) socket.terminate();
   }
 
@@ -198,6 +185,8 @@ export class BrowserBridge {
     };
     stream.prependListener('data', limit);
     let heartbeat: NodeJS.Timeout | undefined;
+    let discovered = false;
+    let profile: string | undefined;
     let timer = setTimeout(() => socket.terminate(), authTimeout);
     socket.on('error', () => socket.terminate());
     socket.once('close', () => {
@@ -205,7 +194,12 @@ export class BrowserBridge {
       clearInterval(heartbeat);
       stream.off('data', limit);
       this.#paired.delete(socket);
-      for (const tool of this.#tools.values()) if (tool.socket === socket) tool.reject(new Error('The Arkride side panel was closed'));
+      this.#subscribers.delete(socket);
+      if (profile && this.#workers.get(profile)?.socket === socket) {
+        this.#workers.delete(profile);
+        this.#changed();
+      }
+      for (const tool of this.#tools.values()) if (tool.socket === socket) tool.reject(new Error('Browser disconnected. The action was not replayed.'));
     });
     let active = 0;
     socket.on('message', async (data, binary) => {
@@ -221,25 +215,61 @@ export class BrowserBridge {
       if (!paired) {
         const token = message?.token;
         const expiry = authorize && typeof token === 'string' ? authorize(token) : 0;
-        const resume = authorize ? (expiry > Date.now() ? token : null) : this.#authenticate(token);
-        if (!resume) return socket.close(1008);
+        if (authorize) {
+          if (!(expiry > Date.now())) return socket.close(1008);
+        } else if (!discovered) {
+          if (!this.#endpoint || typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token) || !sameToken(token, this.#endpoint.token)) return socket.close(1008);
+          discovered = true;
+          return send(socket, JSON.stringify({ proof: this.#endpoint.proof }));
+        } else {
+          const { secret, browser } = message ?? {};
+          if (typeof secret !== 'string' || !/^[-0-9a-f]{36}$/.test(secret) || !['Chrome', 'Edge'].includes(browser)) return socket.close(1008);
+          const id = createHash('sha256').update(secret).digest('hex');
+          if (!this.#access.profiles.some(p => p.id === id)) {
+            if (this.#requests.size >= 16) this.#requests.delete(this.#requests.keys().next().value!);
+            this.#requests.set(id, { profile: { id, name: `${browser} · ${id.slice(0, 8)}` }, expires: Date.now() + 90000 });
+            return socket.close(1008);
+          }
+          profile = id;
+          this.#workers.get(id)?.socket.terminate();
+          this.#workers.set(id, { socket, state: { profile: id, tabs: [], control: false } });
+        }
         clearTimeout(timer);
         stream.off('data', limit);
         if (authorize) {
           timer = setTimeout(() => socket.close(1008), expiry - Date.now());
+          this.#subscribers.add(socket);
           // Keep idle workspaces connected through reverse proxies.
           heartbeat = setInterval(() => socket.ping(), 25_000);
         }
         this.#paired.add(socket);
-        send(socket, JSON.stringify({ ready: true, resume }));
+        send(socket, JSON.stringify(authorize ? { ready: true, resume: token } : { ready: true }));
+        if (profile) {
+          // Application frames, not TCP keepalives, keep a Manifest V3 worker alive.
+          heartbeat = setInterval(() => send(socket, '{"heartbeat":true}'), 20000);
+          this.#changed();
+        }
         this.#onConnect();
         return;
+      }
+      if (profile) {
+        const worker = this.#workers.get(profile);
+        if (worker?.socket !== socket) return socket.terminate();
+        if (typeof message?.subscribed === 'boolean') {
+          if (message.subscribed) this.#subscribers.add(socket);
+          else this.#subscribers.delete(socket);
+          return;
+        }
+        if (message?.tabs) {
+          if (!Array.isArray(message.tabs) || typeof message.control !== 'boolean' || !message.tabs.every((tab: unknown) => isTab(tab))) return socket.close(1008);
+          worker.state = { profile, tabs: message.tabs, control: message.control };
+          if (profile === this.#access.selected) this.#changed();
+          return;
+        }
       }
       if (message?.toolResult) return this.#toolResult(socket, message.toolResult);
       const { id, method, args } = message ?? {};
       if (!Number.isSafeInteger(id) || typeof method !== 'string' || !Array.isArray(args)) return socket.close(1008);
-      this.#paired.delete(socket);
-      this.#paired.add(socket);
       if (active >= 64) return send(socket, JSON.stringify({ id, error: 'Too many requests in progress. Try again shortly.' }));
       active++;
       try {
@@ -258,14 +288,20 @@ export class BrowserBridge {
     if (tool?.socket !== socket) return;
     if (typeof error === 'string') tool.reject(new Error(error));
     else if (isContent(content)) tool.resolve(content);
-    else tool.reject(new Error('The Arkride side panel sent an invalid result'));
+    else tool.reject(new Error('The browser sent an invalid result'));
   }
 
-  /** Has the panel used last act on the user's tabs. */
+  /** Explicit tab handles never fall back to the current profile, even after a disconnect. */
   async tool(args: BrowserToolArgs, signal: AbortSignal): Promise<BrowserToolContent[]> {
     signal.throwIfAborted();
-    const socket = [...this.#paired].findLast(entry => entry.readyState === WebSocket.OPEN);
-    if (!socket) throw new Error('Open the Arkride side panel in Chrome or Edge first.');
+    let worker = this.#workers.get(this.#access.selected ?? '');
+    if (args.tabId != null) {
+      const matches = [...this.#workers.values()].filter(entry => entry.state.tabs.some(tab => tab.id === args.tabId));
+      if (matches.length !== 1) throw new Error('This tab is no longer available. Attach it again.');
+      worker = matches[0];
+    }
+    const socket = worker?.socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error('Connect and select a browser profile in Settings → omp.');
     const id = ++this.#lastTool;
     const { promise, resolve, reject } = Promise.withResolvers<BrowserToolContent[]>();
     const cancel = (reason: string) => {
@@ -287,8 +323,8 @@ export class BrowserBridge {
   }
 
   push(push: Push) {
-    if (!this.connected) return;
+    if (!this.#subscribers.size) return;
     const text = JSON.stringify({ push });
-    for (const socket of this.#paired) send(socket, text);
+    for (const socket of this.#subscribers) send(socket, text);
   }
 }

@@ -1,9 +1,9 @@
-import type { AgentMeta, Item } from './types.ts';
+import type { AgentMeta, Item, OpenItem, ProgressReport, TodoPhase, UiRequest } from './types.ts';
 
 export type CompanionMood = 'idle' | 'running' | 'waiting' | 'completed' | 'failed';
 export type CompanionActivity = 'thinking' | 'writing' | 'reading' | 'editing' | 'command' | 'searching' | 'browsing' | 'delegating';
 
-export interface CompanionState {
+interface CompanionSummary {
   mood: CompanionMood;
   /** Only while mood is 'running'. */
   activity?: CompanionActivity;
@@ -13,18 +13,32 @@ export interface CompanionState {
   detail: string;
   /** Workers of that session at work now. */
   workers: number;
-  /** Further sessions at work or waiting. */
-  others: number;
   /** 0-100, absent while unknown. */
   progress?: number;
+}
+
+export interface CompanionRow extends CompanionSummary {
+  id: string;
+  workerDetails: string[];
+  verify: string[];
+  todos: string[];
+  suggestions: string[];
+  report?: string;
+}
+
+export interface CompanionState extends CompanionSummary {
+  /** Further sessions at work or waiting. */
+  others: number;
+  /** Primary session first, followed by other active sessions and unseen finishes. */
+  sessions?: CompanionRow[];
 }
 
 export interface CompanionBridge {
   onState(listener: (state: CompanionState) => void): void;
   /** Call once the listener is set; main answers with the current state. */
   ready(): void;
-  /** Bring Arkride forward on the session shown. */
-  open(): void;
+  /** Bring Arkride forward on the chosen session, by default the primary one. */
+  open(sessionId?: string): void;
   /** Show the companion's context menu. */
   menu(): void;
   /** Move the window by this many screen pixels. */
@@ -44,6 +58,11 @@ export interface CompanionSession {
   needsInput: boolean;
   busy: boolean;
   agents: readonly { meta: AgentMeta; items: readonly Item[] }[];
+  todos?: readonly TodoPhase[];
+  requests?: readonly UiRequest[];
+  reports?: readonly ProgressReport[];
+  openItems?: readonly OpenItem[];
+  suggestions?: readonly string[];
 }
 
 type Agent = CompanionSession['agents'][number];
@@ -106,17 +125,45 @@ function busyAgent(main: Agent, agents: readonly Agent[]) {
   return worker ?? main;
 }
 
-function describe(session: CompanionSession, mood: Exclude<CompanionMood, 'idle'>, others: number): CompanionState {
+function concise(text: string) {
+  const line = text.trim().replace(/\s+/g, ' ');
+  return line.length > DETAIL_MAX ? `${line.slice(0, DETAIL_MAX - 1)}…` : line;
+}
+
+function requestLabel(request: UiRequest) {
+  if (request.secret) return 'Secret input needed';
+  if (request.approval) return 'Approval needed';
+  if (request.method === 'confirm') return 'Confirmation needed';
+  return 'Needs your answer';
+}
+
+const TODO_LABELS = { pending: 'Pending', in_progress: 'In progress', completed: 'Done', abandoned: 'Abandoned' };
+
+function describe(session: CompanionSession, mood: Exclude<CompanionMood, 'idle'>): CompanionRow {
   const main = session.agents.find(agent => agent.meta.id === 'main');
-  let workers = 0;
-  for (const { meta } of session.agents) if (meta.id !== 'main' && (meta.status === 'running' || meta.status === 'waiting')) workers++;
-  const state: CompanionState = { mood, title: session.title || 'New session', detail: '', workers, others };
+  const workerDetails: string[] = [];
+  for (const { meta, items } of session.agents) {
+    if (meta.id === 'main' || (meta.status !== 'running' && meta.status !== 'waiting')) continue;
+    const item = meta.status === 'running' ? liveItem(items) : undefined;
+    const detail = meta.status === 'waiting' ? 'Waiting' : (item?.kind === 'tool' && item.intent) || LABELS[activityOf(item, 0)];
+    workerDetails.push(concise(`${meta.id}: ${detail}`));
+  }
+  const verify: string[] = session.requests?.map(requestLabel) ?? [];
+  const question = verify[0];
+  for (const item of session.openItems ?? []) if (item.kind === 'unverified' && !item.deferred) verify.push(item.text);
+  const todos: string[] = [];
+  for (const phase of session.todos ?? []) for (const task of phase.tasks) todos.push(`${TODO_LABELS[task.status]}: ${task.content}`);
+  const workers = workerDetails.length;
+  const state: CompanionRow = { id: session.id, mood, title: session.title || 'New session', detail: '', workers, workerDetails, verify, todos, suggestions: session.suggestions?.slice() ?? [] };
+  const startedAt = main?.meta.startedAt;
+  const report = session.reports?.findLast(entry => entry.startedAt === startedAt);
+  if (report) state.report = report.text;
   if (mood === 'completed') state.detail = 'Done';
   else if (mood === 'failed') state.detail = 'Stopped with an error';
   else {
     const percent = main?.meta.progressPercent;
     if (percent !== undefined) state.progress = Math.min(100, Math.max(0, Math.round(percent)));
-    if (mood === 'waiting') state.detail = 'Needs your answer';
+    if (mood === 'waiting') state.detail = question ?? 'Needs your answer';
     else if (main) {
       const actor = busyAgent(main, session.agents);
       const item = liveItem(actor.items);
@@ -125,7 +172,7 @@ function describe(session: CompanionSession, mood: Exclude<CompanionMood, 'idle'
       const own = activity === 'thinking' && /^[A-Z]/.test(actor.meta.activity) ? actor.meta.activity : LABELS[activity];
       const detail = (item?.kind === 'tool' && item.intent) || own;
       state.activity = activity;
-      state.detail = detail.length > DETAIL_MAX ? `${detail.slice(0, DETAIL_MAX - 1)}…` : detail;
+      state.detail = concise(detail);
     }
   }
   return state;
@@ -143,7 +190,7 @@ function unseen(session: CompanionSession, seenAt: number) {
  * among several of a kind the latest. `sessionId` is the one shown.
  */
 export function companionState(sessions: Iterable<CompanionSession>, seenAt: number): { state: CompanionState; sessionId?: string } {
-  let best: { session: CompanionSession; mood: Exclude<CompanionMood, 'idle'>; rank: number } | undefined;
+  const visible: { session: CompanionSession; mood: Exclude<CompanionMood, 'idle'>; rank: number }[] = [];
   let active = 0;
   for (const session of sessions) {
     let mood: Exclude<CompanionMood, 'idle'> | undefined;
@@ -153,10 +200,13 @@ export function companionState(sessions: Iterable<CompanionSession>, seenAt: num
     else mood = unseen(session, seenAt);
     if (!mood) continue;
     if (rank > 1) active++;
-    if (!best || rank > best.rank || (rank === best.rank && session.updatedAt > best.session.updatedAt)) best = { session, mood, rank };
+    visible.push({ session, mood, rank });
   }
-  if (!best) return { state: { mood: 'idle', title: '', detail: '', workers: 0, others: 0 } };
-  return { state: describe(best.session, best.mood, best.rank > 1 ? active - 1 : 0), sessionId: best.session.id };
+  if (!visible.length) return { state: { mood: 'idle', title: '', detail: '', workers: 0, others: 0 } };
+  visible.sort((a, b) => b.rank - a.rank || b.session.updatedAt - a.session.updatedAt);
+  const rows = visible.map(({ session, mood }) => describe(session, mood));
+  const { id, mood, title, detail, workers, activity, progress } = rows[0]!;
+  return { state: { mood, title, detail, workers, activity, progress, others: Math.max(0, active - 1), sessions: rows }, sessionId: id };
 }
 
 /** `position`, moved as little as needed for the whole window to be inside `area`. */

@@ -63,6 +63,10 @@ button:focus-visible {
     visibility 0s 0.18s;
 }
 
+.bubble[hidden] {
+  display: none;
+}
+
 .bubble.on {
   opacity: 1;
   transform: none;
@@ -156,6 +160,126 @@ button:focus-visible {
   to {
     transform: translateX(290%);
   }
+}
+
+/* --- Session list and detail --- */
+
+.percent {
+  color: var(--accent);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sessions {
+  position: absolute;
+  inset: 4px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  animation: expand 200ms var(--settle);
+  transform-origin: 50% 25%;
+}
+
+@keyframes expand {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+}
+
+.sessions header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px 4px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.sessions button {
+  color: var(--accent);
+  background: transparent;
+  padding: 6px;
+}
+
+.sessions button:hover {
+  background: var(--raised);
+}
+
+.sessions button:focus-visible {
+  outline-offset: -2px;
+}
+
+.session-scroll {
+  flex: 1;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--muted) transparent;
+}
+
+.sessions .session-row {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  padding: 9px 12px;
+  text-align: left;
+  color: inherit;
+  border-bottom: 1px solid var(--line);
+}
+
+.worker {
+  color: var(--muted);
+  font-size: 11px;
+  padding-left: 8px;
+  border-left: 2px solid var(--line);
+}
+
+.session-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin-top: 2px;
+  color: var(--warn);
+  font-size: 11px;
+}
+
+.session-links span:last-child {
+  margin-left: auto;
+  color: var(--accent);
+}
+
+.session-details {
+  padding: 10px 12px;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.session-details .title,
+.session-details .detail {
+  white-space: pre-wrap;
+}
+
+.session-details h3 {
+  margin: 10px 0 2px;
+  color: var(--warn);
+  font-size: 12px;
+}
+
+.session-details ul {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.sessions .open-session {
+  border-top: 1px solid var(--line);
+  padding: 9px;
+  font-weight: 600;
 }
 
 /* --- Button over the creature --- */
@@ -462,6 +586,19 @@ text.hidden {
 
 [data-scene='failed'] .bulb {
   fill: var(--bad);
+}
+
+.mate-gold {
+  --accent: var(--warn);
+}
+
+.mate-mint {
+  --accent: var(--ok);
+}
+
+.mate-gold .stroke,
+.mate-mint .stroke {
+  stroke-width: 1.7;
 }
 
 /* Workers circle whatever the creature is doing, larger in front. */

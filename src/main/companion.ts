@@ -44,11 +44,13 @@ export class Companion {
       this.#sent = undefined;
       this.#send();
     });
-    const open = () => {
-      this.#host.open(this.#shown);
+    const open = (sessionId = this.#shown) => {
+      this.#host.open(sessionId);
       this.seen();
     };
-    this.#on('companion:open', open);
+    this.#on('companion:open', id => {
+      if (id === undefined || (typeof id === 'string' && this.#sent?.sessions?.some(row => row.id === id))) open(id);
+    });
     this.#on('companion:menu', () => {
       const window = this.#window!;
       // On Windows, Escape goes to the foreground app unless the popup's owner has focus.
@@ -57,7 +59,7 @@ export class Companion {
         window.focus();
       }
       Menu.buildFromTemplate([
-        { label: 'Open Arkride', click: open },
+        { label: 'Open Arkride', click: () => open() },
         { label: 'Hide companion', click: () => this.#host.hide() },
       ]).popup({
         window,

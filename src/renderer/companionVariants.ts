@@ -3,6 +3,20 @@
  * each passes through. The player adds the resting pose at both ends, so any variant can follow any other.
  */
 
+import type { CompanionState } from '../shared/companion.ts';
+
+export function companionWorkers(state: CompanionState): number {
+  return state.sessions?.reduce((total, row) => total + (row.mood === 'running' ? row.workers : 0), 0) ?? state.workers;
+}
+
+export function companionScene(state: CompanionState): string {
+  if (state.mood !== 'running') return state.mood;
+  const multipleSessions = state.sessions?.some((row, i) => i > 0 && row.mood === 'running') ?? state.others > 0;
+  const multipleWorkers = companionWorkers(state) > 1;
+  if (multipleSessions) return multipleWorkers ? 'multiSessionWorkers' : 'multiSession';
+  return multipleWorkers ? 'multiWorker' : (state.activity ?? 'thinking');
+}
+
 /** A CSS transform, or one with an opacity. '' keeps the transform at rest. */
 export type Pose = string | [transform: string, opacity: number];
 
@@ -20,6 +34,7 @@ const hold = (count: number, pose: Pose) => times(count, pose);
 const move = (x: number, y: number) => `translate(${x}px, ${y}px)`;
 const turn = (deg: number) => `rotate(${deg}deg)`;
 const size = (x: number, y = x) => `scale(${x}, ${y})`;
+const ball = (x: number, y: number): Pose => [move(x, y), 1];
 const SHOWN: Pose = ['', 1];
 const HIDDEN: Pose = ['', 0];
 /** Closes the open eyes and shows the shut ones for as long as the other tracks' frames say. */
@@ -40,6 +55,73 @@ function juggled(lag: number): Pose[] {
 }
 
 const blinks: Pose[] = ['', size(1, 0.08), '', '', '', size(1, 0.08), '', size(1, 0.08), '', ''];
+
+// The lead's hands travel with the body. A raised hand cues the teammate on that side.
+function lead(body: string, gaze: string, handL: string, handR: string) {
+  return { body, gaze, handL, handR };
+}
+
+const captain = {
+  ready: lead('', '', move(6, 4), move(-6, 4)),
+  crouch: lead(size(1.08, 0.88), move(0, 5), move(8, 12), move(-8, 12)),
+  jump: lead(move(0, -22), move(0, -6), move(-8, -18), move(8, -18)),
+  reach: lead(move(0, -6), move(0, -7), move(12, -52), move(-12, -52)),
+  spread: lead(size(1.04, 0.97), move(0, -2), move(-16, -10), move(16, -10)),
+  gather: lead(move(0, -3), move(0, 6), move(32, 9), move(-32, 9)),
+  left: lead(turn(-7), move(-8, 0), move(-8, -8), move(-12, 8)),
+  right: lead(turn(7), move(8, 0), move(12, 8), move(8, -8)),
+  lobL: lead(turn(-5), move(-6, -6), move(-4, -40), move(-8, 4)),
+  lobR: lead(turn(5), move(6, -6), move(8, 4), move(4, -40)),
+  scoopL: lead(move(-6, 2), move(-7, 5), move(-6, 16), move(-14, 8)),
+  scoopR: lead(move(6, 2), move(7, 5), move(14, 8), move(6, 16)),
+};
+
+// X is inward for either teammate. The inner hand can signal independently of the hop.
+const partner = {
+  wait: [0, 0, 0],
+  meet: [12, 0, -6],
+  clap: [8, -6, -18],
+  duck: [-3, 14, 6],
+  back: [-15, 0, -4],
+  lift: [0, -26, -12],
+  peak: [4, -60, -4],
+  wing: [-14, -42, -14],
+  dive: [14, -32, 8],
+  wave: [0, 0, -22],
+} as const;
+
+// Frequent hand-off points, relative to the balls' shared resting position.
+const palmL = ball(-56, 0);
+const palmR = ball(56, 0);
+const highL = ball(-52, -36);
+const highR = ball(52, -36);
+const topL = ball(-62, -62);
+const topR = ball(62, -62);
+const sky = ball(0, -80);
+const lowL = ball(-54, 22);
+const lowR = ball(54, 22);
+const basket = ball(0, 28);
+
+type Beat = [lead: keyof typeof captain, left: keyof typeof partner, right: keyof typeof partner, first?: Pose, second?: Pose, third?: Pose];
+
+/** One row per beat, so catches, glances and hand-offs stay on the same frame. */
+function team(name: string, beats: Beat[]): Variant {
+  const tracks: Variant['tracks'] = {};
+  for (const part of ['body', 'gaze', 'handL', 'handR'] as const) tracks[part] = beats.map(([cue]) => captain[cue][part]);
+  for (const side of ['L', 'R'] as const) {
+    const index = side === 'L' ? 1 : 2;
+    const inward = side === 'L' ? 1 : -1;
+    tracks[`mate${side}`] = beats.map(beat => {
+      const [x, y] = partner[beat[index]];
+      return move(inward * x, y);
+    });
+    tracks[`mateHand${side}`] = beats.map(beat => move(0, partner[beat[index]][2]));
+  }
+  for (const index of [3, 4, 5] as const) {
+    if (beats.some(beat => beat[index])) tracks[`ball${index - 2}`] = beats.map(beat => beat[index] ?? HIDDEN);
+  }
+  return { name, seconds: (beats.length + 1) * 0.46, tracks };
+}
 
 export const VARIANTS: Record<string, Variant[]> = {
   idle: [
@@ -580,6 +662,531 @@ export const VARIANTS: Record<string, Variant[]> = {
         gaze: [move(9, 0), move(9, 0), move(-9, 0), move(-2, -8), move(-2, -8), ''],
         swarm: [move(14, 0), move(14, 0), move(-14, 0), move(0, -10), move(0, -10), ''],
         mouth: times(6, [size(1.1, 1.1), 1], [size(1, 0.4), 1]),
+      },
+    },
+  ],
+
+  multiWorker: [
+    team('relayLaunch', [
+      ['left', 'meet', 'wait', ball(-56, 0)],
+      ['lobL', 'clap', 'duck', ball(-50, -38)],
+      ['reach', 'lift', 'wave', ball(0, -76)],
+      ['lobR', 'wait', 'dive', ball(50, -38)],
+      ['right', 'wave', 'meet', ball(56, 0)],
+      ['spread', 'clap', 'clap'],
+    ]),
+    team('crewHighFive', [
+      ['left', 'clap', 'back'],
+      ['ready', 'back', 'wait'],
+      ['right', 'wait', 'clap'],
+      ['gather', 'duck', 'duck'],
+      ['spread', 'meet', 'meet'],
+      ['jump', 'lift', 'lift'],
+    ]),
+    team('staircaseAscent', [
+      ['left', 'lift', 'wait'],
+      ['lobL', 'peak', 'wait'],
+      ['jump', 'peak', 'duck'],
+      ['lobR', 'dive', 'lift'],
+      ['right', 'meet', 'peak'],
+      ['crouch', 'duck', 'dive'],
+      ['ready', 'wave', 'meet'],
+    ]),
+    team('safetyNet', [
+      ['reach', 'wing', 'wing', ball(0, -78)],
+      ['spread', 'dive', 'dive', ball(44, -44)],
+      ['scoopR', 'meet', 'duck', ball(54, 13)],
+      ['gather', 'clap', 'meet', ball(0, 30)],
+      ['crouch', 'duck', 'duck', ball(0, 36)],
+      ['jump', 'lift', 'lift', ball(0, 8)],
+    ]),
+    team('swingBridge', [
+      ['lobL', 'wing', 'meet'],
+      ['left', 'dive', 'back'],
+      ['crouch', 'meet', 'meet'],
+      ['right', 'back', 'dive'],
+      ['lobR', 'meet', 'wing'],
+      ['spread', 'lift', 'lift'],
+    ]),
+    team('twinBoosters', [
+      ['crouch', 'meet', 'meet'],
+      ['gather', 'clap', 'clap'],
+      ['jump', 'dive', 'dive'],
+      ['reach', 'peak', 'peak'],
+      ['spread', 'wing', 'wing'],
+      ['crouch', 'back', 'back'],
+    ]),
+    team('rollCall', [
+      ['left', 'wave', 'wait'],
+      ['left', 'lift', 'wait'],
+      ['ready', 'meet', 'wait'],
+      ['right', 'wait', 'wave'],
+      ['right', 'wait', 'lift'],
+      ['gather', 'meet', 'meet'],
+      ['spread', 'wave', 'wave'],
+    ]),
+    team('bucketBrigade', [
+      ['scoopL', 'duck', 'wait', ball(-70, 20)],
+      ['left', 'meet', 'wait', ball(-54, 4)],
+      ['gather', 'wave', 'meet', ball(-14, 24)],
+      ['gather', 'back', 'wave', ball(14, 24)],
+      ['right', 'wait', 'meet', ball(54, 4)],
+      ['lobR', 'wait', 'dive', ball(56, -30)],
+      ['reach', 'lift', 'peak', ball(64, -64)],
+    ]),
+    team('wingInspection', [
+      ['scoopL', 'meet', 'back'],
+      ['left', 'lift', 'duck'],
+      ['lobL', 'wing', 'wait'],
+      ['reach', 'peak', 'peak'],
+      ['lobR', 'wait', 'wing'],
+      ['right', 'duck', 'lift'],
+      ['scoopR', 'back', 'meet'],
+    ]),
+    team('teamBow', [
+      ['spread', 'wave', 'wave'],
+      ['gather', 'clap', 'clap'],
+      ['crouch', 'duck', 'duck'],
+      ['crouch', 'duck', 'duck'],
+      ['ready', 'meet', 'meet'],
+      ['reach', 'lift', 'lift'],
+    ]),
+    team('leapfrogLine', [
+      ['crouch', 'lift', 'duck'],
+      ['left', 'peak', 'duck'],
+      ['jump', 'dive', 'meet'],
+      ['jump', 'duck', 'dive'],
+      ['right', 'duck', 'peak'],
+      ['crouch', 'duck', 'lift'],
+    ]),
+    team('splitSearch', [
+      ['gather', 'meet', 'meet'],
+      ['spread', 'back', 'back'],
+      ['scoopL', 'duck', 'wing'],
+      ['lobR', 'wait', 'peak', ball(64, -62)],
+      ['right', 'wave', 'dive', ball(54, -28)],
+      ['gather', 'clap', 'meet', ball(12, 24)],
+    ]),
+    team('pushAndPull', [
+      ['left', 'meet', 'back'],
+      ['scoopL', 'clap', 'back'],
+      ['gather', 'meet', 'meet'],
+      ['scoopR', 'back', 'clap'],
+      ['right', 'back', 'meet'],
+      ['spread', 'back', 'back'],
+      ['gather', 'meet', 'meet'],
+    ]),
+    team('beaconSweep', [
+      ['lobL', 'peak', 'duck', ball(-64, -64)],
+      ['reach', 'wing', 'wait', ball(-34, -78)],
+      ['reach', 'lift', 'lift', ball(0, -84)],
+      ['reach', 'wait', 'wing', ball(34, -78)],
+      ['lobR', 'duck', 'peak', ball(64, -64)],
+      ['right', 'wave', 'clap', ball(60, -14)],
+    ]),
+    team('pendulumCrew', [
+      ['left', 'back', 'meet'],
+      ['lobL', 'wing', 'dive'],
+      ['jump', 'lift', 'lift'],
+      ['lobR', 'dive', 'wing'],
+      ['right', 'meet', 'back'],
+      ['crouch', 'duck', 'duck'],
+      ['left', 'back', 'meet'],
+    ]),
+    team('doubleDrum', [
+      ['scoopL', 'duck', 'wave'],
+      ['lobL', 'clap', 'wait'],
+      ['scoopR', 'wave', 'duck'],
+      ['lobR', 'wait', 'clap'],
+      ['crouch', 'duck', 'duck'],
+      ['spread', 'wave', 'wave'],
+      ['crouch', 'duck', 'duck'],
+    ]),
+    team('rescueLift', [
+      ['scoopR', 'wait', 'duck'],
+      ['right', 'meet', 'duck'],
+      ['gather', 'clap', 'meet'],
+      ['lobR', 'dive', 'lift'],
+      ['jump', 'peak', 'wing'],
+      ['spread', 'dive', 'dive'],
+    ]),
+    team('victoryArch', [
+      ['crouch', 'back', 'back'],
+      ['spread', 'wing', 'wing'],
+      ['reach', 'peak', 'peak'],
+      ['jump', 'peak', 'peak'],
+      ['ready', 'dive', 'dive'],
+      ['left', 'wave', 'meet'],
+      ['right', 'meet', 'wave'],
+    ]),
+    {
+      name: 'bankFormation',
+      seconds: 3.6,
+      tracks: {
+        swarm: [turn(-10), turn(-18), turn(-12), '', turn(10), turn(18), turn(12)],
+        body: [turn(5), turn(9), turn(6), '', turn(-5), turn(-9), turn(-6)],
+        handL: [move(-9, -20), move(-14, -32), move(-9, -20), '', move(-6, 6), move(-10, 8), ''],
+        handR: [move(6, 6), move(10, 8), '', '', move(9, -20), move(14, -32), move(9, -20)],
+        gaze: [move(5, -2), move(8, -5), move(7, -3), '', move(-5, -2), move(-8, -5), move(-7, -3)],
+      },
+    },
+    {
+      name: 'liftOffTogether',
+      seconds: 3.2,
+      tracks: {
+        body: [size(1.1, 0.88), move(0, -18), move(0, -24), move(0, -18), move(0, -21), move(0, -12), size(1.08, 0.92)],
+        swarm: ['', move(0, -6), move(0, -24), move(0, -28), move(0, -20), move(0, -23), move(0, -8)],
+        flame: ['', [size(1, 1.2), 1], [size(0.8, 0.8), 1], SHOWN, [size(1, 0.7), 1], HIDDEN, ''],
+        shadow: ['', size(0.7, 1), size(0.5, 1), size(0.7, 1), size(0.6, 1), size(0.8, 1), ''],
+        ...smiling,
+      },
+    },
+  ],
+
+  multiSession: [
+    team('crossDesk', [
+      ['spread', 'meet', 'meet', palmL, palmR],
+      ['lobL', 'dive', 'duck', highL, lowR],
+      ['reach', 'lift', 'wave', sky, basket],
+      ['lobR', 'duck', 'dive', highR, lowL],
+      ['spread', 'meet', 'meet', palmR, palmL],
+      ['gather', 'clap', 'clap'],
+    ]),
+    team('mergeNotes', [
+      ['reach', 'peak', 'peak', topL, topR],
+      ['spread', 'dive', 'dive', highL, highR],
+      ['crouch', 'meet', 'meet', lowL, lowR],
+      ['gather', 'wave', 'wave', ball(-12, 24), ball(12, 24)],
+      ['gather', 'clap', 'clap', basket],
+      ['scoopR', 'wait', 'duck', lowR],
+    ]),
+    team('splitTicket', [
+      ['scoopL', 'duck', 'wait', lowL],
+      ['gather', 'meet', 'meet', basket],
+      ['crouch', 'clap', 'clap', ball(-14, 30), ball(14, 30)],
+      ['spread', 'meet', 'meet', palmL, palmR],
+      ['jump', 'dive', 'dive', highL, highR],
+      ['reach', 'peak', 'peak', topL, topR],
+    ]),
+    team('loopBack', [
+      ['right', 'wait', 'meet', palmR],
+      ['lobR', 'wave', 'wing', topR],
+      ['reach', 'lift', 'lift', sky],
+      ['lobL', 'dive', 'back', highL],
+      ['left', 'meet', 'wait', palmL],
+      ['gather', 'wave', 'meet', basket],
+      ['right', 'wait', 'meet', palmR],
+    ]),
+    team('twinElevators', [
+      ['scoopL', 'duck', 'peak', lowL, topR],
+      ['left', 'meet', 'dive', palmL, highR],
+      ['lobL', 'dive', 'meet', highL, palmR],
+      ['reach', 'peak', 'duck', topL, lowR],
+      ['spread', 'dive', 'dive', highL, highR],
+      ['crouch', 'meet', 'meet', palmL, palmR],
+    ]),
+    team('volleyReturn', [
+      ['left', 'meet', 'back', palmL],
+      ['lobL', 'clap', 'wait', highL],
+      ['reach', 'lift', 'wave', sky],
+      ['lobR', 'wait', 'peak', topR],
+      ['reach', 'wave', 'wing', ball(16, -72)],
+      ['lobL', 'dive', 'wait', highL],
+      ['scoopL', 'duck', 'clap', lowL],
+    ]),
+    team('deskSort', [
+      ['gather', 'meet', 'meet', ball(-12, 24), ball(12, 24)],
+      ['scoopL', 'duck', 'wait', lowL, basket],
+      ['left', 'meet', 'wave', palmL, basket],
+      ['scoopR', 'clap', 'duck', palmL, lowR],
+      ['right', 'wait', 'meet', palmL, palmR],
+      ['spread', 'back', 'back', ball(-80, 0), ball(80, 0)],
+    ]),
+    team('tapToSync', [
+      ['left', 'clap', 'meet', highL, palmR],
+      ['scoopL', 'duck', 'wait', lowL, palmR],
+      ['right', 'meet', 'clap', palmL, highR],
+      ['scoopR', 'wait', 'duck', palmL, lowR],
+      ['jump', 'lift', 'lift', highL, highR],
+      ['crouch', 'duck', 'duck', lowL, lowR],
+    ]),
+    team('skyMeeting', [
+      ['lobL', 'lift', 'back', highL],
+      ['reach', 'peak', 'dive', topL, highR],
+      ['reach', 'peak', 'peak', ball(-24, -76), ball(24, -76)],
+      ['jump', 'wing', 'wing', sky],
+      ['lobR', 'wave', 'dive', highR],
+      ['right', 'wait', 'meet', palmR],
+    ]),
+    team('sidePocket', [
+      ['scoopR', 'wave', 'duck', lowR],
+      ['gather', 'meet', 'meet', basket],
+      ['scoopL', 'duck', 'wait', lowL],
+      ['left', 'back', 'wave', ball(-84, 4)],
+      ['lobL', 'wing', 'lift', ball(-84, -48)],
+      ['reach', 'peak', 'clap', topL],
+    ]),
+    team('overUnder', [
+      ['lobL', 'peak', 'wait', topL, palmR],
+      ['reach', 'wing', 'dive', sky, highR],
+      ['lobR', 'wait', 'peak', topR, ball(22, -74)],
+      ['right', 'clap', 'meet', palmR, ball(-34, -70)],
+      ['gather', 'dive', 'wave', basket, highL],
+      ['scoopL', 'meet', 'wait', lowL, palmL],
+    ]),
+    team('catchUp', [
+      ['left', 'meet', 'duck', palmL],
+      ['lobL', 'dive', 'wave', highL, palmL],
+      ['reach', 'peak', 'lift', sky, highL],
+      ['lobR', 'wave', 'peak', topR, sky],
+      ['right', 'wait', 'meet', palmR, highR],
+      ['scoopR', 'clap', 'duck', lowR, palmR],
+    ]),
+    team('threeWayCheck', [
+      ['gather', 'meet', 'meet', palmL, basket, palmR],
+      ['lobL', 'dive', 'wait', highL, basket, palmR],
+      ['crouch', 'meet', 'meet', palmL, ball(0, 40), palmR],
+      ['lobR', 'wait', 'dive', palmL, basket, highR],
+      ['spread', 'clap', 'clap', palmL, basket, palmR],
+    ]),
+    team('risingQueue', [
+      ['scoopL', 'duck', 'wait', lowL],
+      ['left', 'meet', 'wait', palmL, lowL],
+      ['lobL', 'dive', 'wave', highL, palmL, lowL],
+      ['reach', 'peak', 'lift', topL, highL, palmL],
+      ['reach', 'wing', 'peak', sky, topL, highL],
+      ['lobR', 'lift', 'wing', topR, sky, topL],
+    ]),
+    team('unpackPair', [
+      ['reach', 'peak', 'peak', sky],
+      ['reach', 'wing', 'wing', ball(-28, -74), ball(28, -74)],
+      ['lobR', 'peak', 'dive', topL, highR],
+      ['right', 'dive', 'meet', highL, palmR],
+      ['left', 'meet', 'back', palmL, ball(82, 0)],
+      ['spread', 'back', 'wave', ball(-82, 0), ball(82, 0)],
+    ]),
+    team('roundRobin', [
+      ['reach', 'meet', 'meet', sky, palmL, palmR],
+      ['lobR', 'dive', 'duck', highR, highL, lowR],
+      ['right', 'peak', 'meet', palmR, sky, basket],
+      ['scoopL', 'duck', 'dive', lowR, highR, lowL],
+      ['gather', 'meet', 'meet', basket, palmR, palmL],
+      ['lobL', 'dive', 'wave', lowL, lowR, highL],
+      ['reach', 'meet', 'duck', palmL, basket, sky],
+    ]),
+    team('stackReview', [
+      ['right', 'wait', 'meet', palmR],
+      ['lobR', 'wave', 'dive', highR, palmR],
+      ['reach', 'lift', 'peak', topR, highR, palmR],
+      ['lobR', 'clap', 'dive', highR, palmR, lowR],
+      ['gather', 'meet', 'duck', palmR, lowR, basket],
+      ['scoopL', 'duck', 'wait', lowR, basket, lowL],
+    ]),
+    team('bounceMail', [
+      ['left', 'meet', 'wait', palmL],
+      ['scoopL', 'duck', 'wave', ball(-44, 40)],
+      ['gather', 'clap', 'meet', ball(0, 20)],
+      ['scoopR', 'back', 'duck', ball(44, 40)],
+      ['right', 'wave', 'meet', palmR],
+      ['lobR', 'lift', 'wing', topR],
+    ]),
+    {
+      name: 'bounceBetween',
+      seconds: 3.6,
+      tracks: {
+        ball1: [ball(-48, -12), ball(-48, -55), ball(-48, -64), ball(-48, -52), ball(-48, -12), ball(-48, -10), ball(-48, -12)],
+        ball2: [ball(48, -12), ball(48, -10), ball(48, -12), ball(48, -52), ball(48, -64), ball(48, -55), ball(48, -12)],
+        handL: [move(-6, -6), move(-6, -28), move(-6, -16), move(-6, -10), move(-6, -6), move(-6, -4), move(-6, -6)],
+        handR: [move(6, -6), move(6, -4), move(6, -6), move(6, -10), move(6, -16), move(6, -28), move(6, -6)],
+        gaze: [move(-6, 0), move(-8, -5), move(-6, -6), move(0, -6), move(6, -6), move(8, -5), move(6, 0)],
+        antenna: [turn(-10), turn(-24), turn(-16), '', turn(16), turn(24), turn(10)],
+      },
+    },
+    {
+      name: 'swapSides',
+      seconds: 3.2,
+      tracks: {
+        ball1: [ball(-52, -8), ball(-58, -42), ball(-36, -70), ball(0, -80), ball(36, -70), ball(58, -42), ball(52, -8)],
+        ball2: [ball(52, -8), ball(62, 10), ball(40, 28), ball(0, 34), ball(-40, 28), ball(-62, 10), ball(-52, -8)],
+        body: [size(1.08, 0.92), move(0, -4), move(0, -12), move(0, -16), move(0, -12), move(0, -4), size(1.08, 0.92)],
+        shadow: ['', '', size(0.8, 1), size(0.6, 1), size(0.8, 1), '', ''],
+        gaze: [move(-6, 0), move(-8, -3), move(-5, -6), move(0, -6), move(5, -6), move(8, -3), move(6, 0)],
+      },
+    },
+  ],
+
+  multiSessionWorkers: [
+    team('tripleLaunch', [
+      ['gather', 'meet', 'meet', palmL, basket, palmR],
+      ['crouch', 'duck', 'duck', lowL, ball(0, 38), lowR],
+      ['jump', 'dive', 'dive', highL, ball(0, 12), highR],
+      ['reach', 'peak', 'peak', topL, basket, topR],
+      ['spread', 'wing', 'wing', ball(-86, -46), basket, ball(86, -46)],
+      ['gather', 'wave', 'wave', HIDDEN, basket],
+    ]),
+    team('orbitExchange', [
+      ['left', 'meet', 'peak', palmL, topR],
+      ['lobL', 'dive', 'wing', highL, sky],
+      ['reach', 'peak', 'lift', ball(-26, -80), topL],
+      ['lobR', 'dive', 'peak', topR, highL],
+      ['spread', 'meet', 'meet', palmR, palmL],
+      ['crouch', 'duck', 'duck', lowR, lowL],
+    ]),
+    team('roofTruss', [
+      ['spread', 'back', 'back', ball(-84, 0), ball(84, 0)],
+      ['jump', 'wing', 'wing', ball(-84, -42), ball(84, -42)],
+      ['reach', 'peak', 'peak', topL, topR, sky],
+      ['lobL', 'dive', 'peak', highL, topR, ball(-20, -76)],
+      ['lobR', 'peak', 'dive', topL, highR, ball(20, -76)],
+      ['reach', 'peak', 'peak', topL, topR, sky],
+    ]),
+    team('conveyorCrew', [
+      ['scoopL', 'duck', 'wait', lowL],
+      ['gather', 'meet', 'wave', basket, lowL],
+      ['scoopR', 'duck', 'duck', lowR, basket, lowL],
+      ['right', 'meet', 'meet', palmR, lowR, basket],
+      ['lobR', 'lift', 'dive', highR, palmR, lowR],
+      ['reach', 'clap', 'peak', topR, highR, palmR],
+    ]),
+    team('cascadeCatch', [
+      ['reach', 'peak', 'peak', sky, topL, topR],
+      ['lobL', 'dive', 'peak', ball(-24, -74), highL, topR],
+      ['left', 'meet', 'dive', topL, palmL, highR],
+      ['scoopL', 'duck', 'meet', highL, lowL, palmR],
+      ['gather', 'meet', 'duck', palmL, basket, lowR],
+      ['spread', 'clap', 'clap', palmL, basket, palmR],
+    ]),
+    team('tandemSlingshot', [
+      ['gather', 'meet', 'meet', basket],
+      ['crouch', 'back', 'back', ball(0, 42)],
+      ['scoopL', 'duck', 'wave', lowL],
+      ['lobL', 'wing', 'lift', topL],
+      ['jump', 'peak', 'peak', sky],
+      ['lobR', 'lift', 'wing', topR],
+      ['right', 'clap', 'meet', palmR],
+    ]),
+    team('alternatingStacks', [
+      ['left', 'meet', 'wait', palmL, highL, topL],
+      ['lobL', 'dive', 'wave', palmL, highL, sky],
+      ['lobR', 'lift', 'peak', palmL, topL, topR],
+      ['reach', 'meet', 'dive', palmL, sky, highR],
+      ['right', 'dive', 'meet', highL, topR, palmR],
+      ['reach', 'peak', 'clap', sky, highR, palmR],
+      ['lobR', 'wave', 'peak', topR, highR, palmR],
+    ]),
+    team('anchorAndScout', [
+      ['scoopL', 'duck', 'wait', lowL, palmR],
+      ['lobR', 'duck', 'wing', lowL, highR],
+      ['reach', 'meet', 'peak', lowL, sky],
+      ['lobL', 'lift', 'wave', palmL, topL],
+      ['left', 'clap', 'meet', palmL, highL],
+      ['gather', 'meet', 'clap', basket, palmL],
+    ]),
+    team('parachuteDrop', [
+      ['reach', 'peak', 'peak', topL, sky, topR],
+      ['lobL', 'wing', 'dive', ball(-84, -48), topL, highR],
+      ['left', 'dive', 'meet', highL, ball(-78, -34), palmR],
+      ['scoopL', 'duck', 'back', lowL, palmL, ball(78, 4)],
+      ['gather', 'clap', 'duck', basket, lowL, lowR],
+    ]),
+    team('doubleGate', [
+      ['crouch', 'duck', 'duck', lowL, lowR],
+      ['lobL', 'peak', 'duck', highL, lowR],
+      ['left', 'wing', 'wave', palmL, basket],
+      ['right', 'wave', 'wing', basket, palmR],
+      ['lobR', 'duck', 'peak', lowL, highR],
+      ['spread', 'meet', 'meet', palmL, palmR],
+    ]),
+    team('followTheLeader', [
+      ['lobR', 'meet', 'dive', highR],
+      ['reach', 'dive', 'peak', topR, highR],
+      ['jump', 'peak', 'wing', sky, topR, highR],
+      ['lobL', 'wing', 'peak', topL, sky, topR],
+      ['left', 'dive', 'lift', highL, topL, sky],
+      ['scoopL', 'meet', 'wave', palmL, highL, topL],
+    ]),
+    team('cornerKicks', [
+      ['scoopL', 'duck', 'back', lowL],
+      ['lobL', 'dive', 'wait', highL],
+      ['reach', 'peak', 'lift', sky],
+      ['lobR', 'wave', 'dive', highR, palmR],
+      ['scoopR', 'meet', 'duck', palmR, lowR],
+      ['gather', 'clap', 'wave', lowR, basket],
+      ['scoopL', 'duck', 'meet', basket, lowL],
+    ]),
+    team('twoWayRadio', [
+      ['lobL', 'wing', 'meet', topL],
+      ['reach', 'peak', 'wave', sky],
+      ['lobR', 'wait', 'peak', topR],
+      ['right', 'duck', 'clap', palmR, highR],
+      ['reach', 'lift', 'wing', palmR, sky],
+      ['lobL', 'peak', 'meet', palmR, topL],
+      ['spread', 'clap', 'clap', palmR, palmL],
+    ]),
+    team('balanceScale', [
+      ['spread', 'meet', 'meet', palmL, palmR, basket],
+      ['scoopL', 'duck', 'lift', lowL, highR, ball(-22, 28)],
+      ['lobR', 'duck', 'peak', lowL, topR, ball(-32, 32)],
+      ['gather', 'meet', 'meet', palmL, palmR, basket],
+      ['scoopR', 'lift', 'duck', highL, lowR, ball(22, 28)],
+      ['lobL', 'peak', 'duck', topL, lowR, ball(32, 32)],
+    ]),
+    team('fanOut', [
+      ['reach', 'lift', 'lift', sky],
+      ['jump', 'peak', 'peak', sky, ball(-22, -74), ball(22, -74)],
+      ['reach', 'wing', 'wing', sky, topL, topR],
+      ['spread', 'back', 'back', sky, ball(-84, -24), ball(84, -24)],
+      ['crouch', 'duck', 'duck', HIDDEN, lowL, lowR],
+      ['gather', 'clap', 'clap', HIDDEN, ball(-14, 26), ball(14, 26)],
+    ]),
+    team('switchbackRun', [
+      ['right', 'wait', 'meet', palmR],
+      ['scoopR', 'wave', 'duck', lowR, palmR],
+      ['gather', 'meet', 'lift', basket, highR],
+      ['scoopL', 'duck', 'peak', lowL, topR],
+      ['left', 'meet', 'wing', palmL, sky],
+      ['lobL', 'dive', 'wave', highL, topL],
+    ]),
+    team('signalEcho', [
+      ['left', 'clap', 'back', palmL],
+      ['lobL', 'dive', 'wait', highL],
+      ['jump', 'lift', 'lift', topL, topR],
+      ['lobR', 'wait', 'dive', HIDDEN, highR],
+      ['right', 'back', 'clap', HIDDEN, palmR],
+      ['spread', 'wave', 'wave', palmL, palmR],
+      ['jump', 'wing', 'wing', highL, highR],
+    ]),
+    team('bringItHome', [
+      ['reach', 'peak', 'peak', topL, sky, topR],
+      ['lobR', 'wing', 'dive', topL, topR, highR],
+      ['right', 'dive', 'meet', highL, highR, palmR],
+      ['scoopR', 'meet', 'duck', palmL, palmR, lowR],
+      ['gather', 'clap', 'clap', lowL, lowR, basket],
+      ['gather', 'wave', 'wave', ball(-16, 26), ball(16, 26), basket],
+      ['jump', 'lift', 'lift'],
+    ]),
+    {
+      name: 'dispatchPairs',
+      seconds: 3.6,
+      tracks: {
+        ball1: [ball(-44, -8), ball(-56, -26), ball(-82, -44), ball(-103, -38), [move(-110, -28), 0], HIDDEN, HIDDEN],
+        ball2: [ball(44, -8), ball(44, -6), ball(44, -8), ball(56, -26), ball(82, -44), ball(103, -38), [move(110, -28), 0]],
+        handL: [move(-2, -4), move(-14, -20), move(-24, -24), move(-12, -12), '', '', ''],
+        handR: [move(2, -4), move(2, -2), move(2, -4), move(14, -20), move(24, -24), move(12, -12), ''],
+        gaze: [move(-6, 0), move(-8, -4), move(-8, -6), move(6, 0), move(8, -4), move(8, -6), ''],
+        swarm: [size(0.9), '', move(-8, -6), move(-16, -10), move(8, -6), move(16, -10), size(1.12, 1)],
+      },
+    },
+    {
+      name: 'signalTowers',
+      seconds: 4,
+      tracks: {
+        ball1: times(2, ball(-74, -48), ball(-74, -72), ball(-74, -48), ball(-74, -42)),
+        ball2: times(2, ball(74, -48), ball(74, -42), ball(74, -48), ball(74, -72)),
+        swarm: times(2, move(0, -8), `${move(0, -12)} ${turn(14)}`, move(0, -8), `${move(0, -12)} ${turn(-14)}`),
+        antenna: times(2, '', turn(-42), '', turn(42)),
+        body: times(2, '', turn(-5), '', turn(5)),
+        gaze: times(2, move(0, -4), move(-8, -6), move(0, -4), move(8, -6)),
       },
     },
   ],

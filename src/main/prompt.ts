@@ -294,7 +294,7 @@ Give every \`task\` item a \`model\` that is exactly one of these strings, chose
 export const BROWSER_TOOL = {
   name: 'browser_tab',
   label: 'Browser tab',
-  description: `See and control the tabs open in the user's Chrome or Edge, through the Arkride side panel.
+  description: `See and control tabs through the Arkride browser extension. List and open use the selected profile; explicit tabIds stay with their original browser session.
 - A message can name the tabs the user attached, with their tabIds: those are what it is about, so use them without \`list\`.
 - Otherwise \`list\` first. It marks the tab the user is looking at, which is what "this page" means.
 - \`read\` returns the page's text and its interactive elements with refs. Act by \`ref\`, or by \`x\`,\`y\` in CSS pixels from a \`screenshot\`. Read again after the page changes.

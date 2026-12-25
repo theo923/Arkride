@@ -1,13 +1,21 @@
 /*
- * The browser tabs a message is about. Only the side panel has a browser around it to attach them from.
- * The tab the user is looking at is attached by itself until they turn that off; others are pinned to the draft.
+ * Both composers follow the current tab or pin individual tabs to a draft.
  */
 import { useSyncExternalStore } from 'react';
-import type { Browser, BrowserTab } from '../shared/browser.ts';
+import { tabStore, type Browser, type BrowserTab } from '../shared/browser.ts';
 import { attachedTabs } from './attachments.ts';
 import { editDraft } from './drafts.ts';
 import { Icon } from './Icon.tsx';
 import { setFollowTab, useStore } from './store.ts';
+
+export let desktopTabs: Browser | undefined;
+export function connectDesktopTabs() {
+  const { browserAccess, onBrowserTabs } = window.arkride;
+  if (!browserAccess || !onBrowserTabs) return;
+  const { browser, update } = tabStore((on, id) => void browserAccess(on ? 'on' : 'off', id));
+  onBrowserTabs(update);
+  desktopTabs = browser;
+}
 
 interface Props {
   browser: Browser;
@@ -32,31 +40,27 @@ export function useAttachedTabs(browser: Browser | undefined, pinned: BrowserTab
 const unpin = (draftKey: string, id: number) => editDraft(draftKey, ({ tabs }) => ({ tabs: tabs.filter(tab => tab.id !== id), walk: null }));
 
 /** Removing the current tab while it attaches by itself turns that off. */
-function useToggle(browser: Browser, draftKey: string, attached: BrowserTab[]) {
+function useDetach(browser: Browser, draftKey: string) {
   const current = useTabs(browser).find(tab => tab.current);
   const follow = useStore(state => state.followTab);
   return (tab: BrowserTab) => {
-    if (!attached.some(other => other.id === tab.id)) return editDraft(draftKey, ({ tabs }) => ({ tabs: [...tabs, tab], walk: null }));
     if (follow && tab.id === current?.id) setFollowTab(false);
     unpin(draftKey, tab.id);
   };
 }
 
 /** Turns attaching the tab the user is looking at on and off. */
-export function TabButton({ browser, draftKey, attached, disabled }: Props & { disabled?: boolean }) {
+export function TabButton({ browser, disabled }: Props & { disabled?: boolean }) {
   const tab = useTabs(browser).find(other => other.current);
-  const on = !!tab && attached.some(other => other.id === tab.id);
+  const on = useStore(state => state.followTab);
   return (
     <button
       className="icon-button"
-      aria-label="Attach the current tab"
+      aria-label="Follow the active browser tab"
       aria-pressed={on}
-      title={tab ? `${on ? 'Stop attaching' : 'Attach'} the current tab: ${tab.title}` : 'Agents cannot use this page'}
-      disabled={disabled || !tab}
-      onClick={() => {
-        setFollowTab(!on);
-        if (on) unpin(draftKey, tab!.id);
-      }}
+      title={on ? 'Stop following the active tab' : tab ? `Follow the active tab: ${tab.title}` : 'Select a connected browser in Settings → omp and open a web page'}
+      disabled={disabled || (!tab && !on)}
+      onClick={() => setFollowTab(!on)}
     >
       <Icon name="tab" />
     </button>
@@ -64,9 +68,8 @@ export function TabButton({ browser, draftKey, attached, disabled }: Props & { d
 }
 
 /** The open tabs, in the menu of things to add. */
-export function TabRows({ browser, draftKey, attached }: Props) {
+export function TabRows({ browser, draftKey, pinned }: Omit<Props, 'attached'> & { pinned: BrowserTab[] }) {
   const tabs = useTabs(browser);
-  const toggle = useToggle(browser, draftKey, attached);
   if (!tabs.length) return null;
   return (
     <div role="group" aria-label="Browser tabs">
@@ -77,9 +80,15 @@ export function TabRows({ browser, draftKey, attached }: Props) {
         {tabs
           .toSorted((a, b) => Number(b.current) - Number(a.current))
           .map(tab => {
-            const on = attached.some(other => other.id === tab.id);
+            const on = pinned.some(other => other.id === tab.id);
             return (
-              <button key={tab.id} role="menuitemcheckbox" aria-checked={on} title={tab.url} onClick={() => toggle(tab)}>
+              <button
+                key={tab.id}
+                role="menuitemcheckbox"
+                aria-checked={on}
+                title={`${on ? 'Unpin' : 'Pin'}: ${tab.url}`}
+                onClick={() => (on ? unpin(draftKey, tab.id) : editDraft(draftKey, ({ tabs }) => ({ tabs: [...tabs, tab], walk: null })))}
+              >
                 <Icon name="tab" />
                 <span className="ellipsis">{tab.title}</span>
                 {on && <Icon name="check" />}
@@ -93,19 +102,26 @@ export function TabRows({ browser, draftKey, attached }: Props) {
 
 export function TabChips({ browser, draftKey, attached }: Props) {
   const control = useSyncExternalStore(browser.subscribe, browser.controlOn);
-  const toggle = useToggle(browser, draftKey, attached);
+  const open = useTabs(browser);
+  const missing = attached.some(tab => !open.some(other => other.id === tab.id));
+  const detach = useDetach(browser, draftKey);
   return (
     <>
       {attached.map(tab => (
         <div key={tab.id} className="chip" title={tab.url}>
           <Icon name="tab" />
           <span className="ellipsis">{tab.title}</span>
-          <button className="icon-button" aria-label={`Remove tab ${tab.title}`} title="Remove" onClick={() => toggle(tab)}>
+          <button className="icon-button" aria-label={`Remove tab ${tab.title}`} title="Remove" onClick={() => detach(tab)}>
             <Icon name="close" />
           </button>
         </div>
       ))}
-      {attached.length > 0 && !control && (
+      {missing && (
+        <p className="tab-note faint" role="status">
+          A pinned tab is closed or belongs to another profile. Its title and address will still be sent.
+        </p>
+      )}
+      {attached.length > 0 && !missing && !control && (
         <p className="tab-note faint" role="status">
           Page control is off, so the agent cannot see {attached.length > 1 ? 'these tabs' : 'this tab'}.{' '}
           <button type="button" className="link" onClick={() => browser.setControl(true)}>

@@ -1,29 +1,18 @@
 import type { Bridge } from '../main/preload.ts';
-import { BROWSER_MAX_REQUEST_BYTES, type BrowserToolContent, HANDOVER_MS } from '../shared/browser.ts';
+import { BROWSER_MAX_REQUEST_BYTES, type BrowserToolContent } from '../shared/browser.ts';
 import type { Push } from '../shared/types.ts';
-
-/** Where the desktop listens, with a pairing code's token or the one a pairing left to resume with. */
-export interface Desktop {
-  port: number;
-  token: string;
-}
 
 /** What the desktop may ask of the browser. */
 export interface Tools {
   run(id: number, args: unknown): Promise<BrowserToolContent[]>;
   cancel(id: number): void;
+  setControl(on: boolean): void;
   /** The connection is gone. */
   stop(): void;
 }
 
 /** The desktop answered and refused the token. */
 export class RejectedError extends Error {}
-
-export function parseCode(code: string): Desktop {
-  const match = /^([1-9]\d{0,4}):([A-Za-z0-9_-]{43})$/.exec(code);
-  if (!match || Number(match[1]) > 65535) throw new Error('Paste the complete pairing code from Arkride desktop.');
-  return { port: Number(match[1]), token: match[2]! };
-}
 
 export function checkRequestSize(text: string, limit = BROWSER_MAX_REQUEST_BYTES) {
   if (text.length * 3 <= limit) return;
@@ -37,44 +26,35 @@ export function checkRequestSize(text: string, limit = BROWSER_MAX_REQUEST_BYTES
   if (bytes > limit) throw new Error('Message too large for the browser connection. Remove attachments or split the message and try again.');
 }
 
-const offline = 'Cannot reach Arkride. Keep the desktop app open and generate a new code.';
-const expired = 'This code is invalid, expired or already used. Generate a new code in Arkride desktop.';
+const offline = 'Cannot reach Arkride. Keep the desktop app open.';
 
-const open = (port: number) => new WebSocket(`ws://127.0.0.1:${port}/arkride`);
-
-/** Waits for the desktop to come back after an update; false when it does not in time. */
-export async function returned(port: number): Promise<boolean> {
-  for (const end = Date.now() + HANDOVER_MS; Date.now() < end;) {
-    const answer = Promise.withResolvers<boolean>();
-    const socket = open(port);
-    socket.onopen = () => answer.resolve(true);
-    socket.onclose = () => answer.resolve(false);
-    const back = await answer.promise;
-    socket.close();
-    if (back) return true;
-    await new Promise(resolve => setTimeout(resolve, 1000));
-  }
-  return false;
+export interface Identity {
+  proof: string;
+  secret: string;
+  browser: string;
 }
 
-/** `disconnected` is told whether the desktop left for an update. */
-export async function connect({ port, token }: Desktop, tools: Tools, disconnected: (updating: boolean) => void): Promise<{ bridge: Bridge; resume: string }> {
-  return connectSocket(open(port), token, disconnected, tools);
-}
-
-export async function connectSocket(socket: WebSocket, token: string, disconnected: (updating: boolean) => void, tools?: Tools) {
-  const auth = Promise.withResolvers<{ bridge: Bridge; resume: string }>();
-  const timer = setTimeout(() => auth.reject(new Error('Connection timed out. Generate a new code and try again.')), 10000);
+export async function connectSocket(socket: WebSocket, token: string, disconnected: () => void, tools?: Tools, identity?: Identity) {
+  const auth = Promise.withResolvers<{ bridge: Bridge }>();
+  let verified = !identity;
+  const timer = setTimeout(() => auth.reject(new Error('Connection timed out.')), 10000);
   socket.onopen = () => socket.send(JSON.stringify({ token }));
-  socket.onclose = event => auth.reject(event.code === 1008 ? new RejectedError(expired) : new Error(offline));
+  socket.onclose = event => auth.reject(event.code === 1008 ? new RejectedError('Access not approved.') : new Error(offline));
   socket.onmessage = event => {
     try {
-      const { ready, resume } = JSON.parse(event.data);
-      if (ready !== true || typeof resume !== 'string') return auth.reject(new Error(offline));
+      const { ready, proof } = JSON.parse(event.data);
+      if (!verified && identity) {
+        // A stale native endpoint may now belong to another process. Never send it the profile secret.
+        if (!identity.proof || proof !== identity.proof) return auth.reject(new Error(offline));
+        verified = true;
+        socket.send(JSON.stringify({ secret: identity.secret, browser: identity.browser }));
+        return;
+      }
+      if (ready !== true) return auth.reject(new Error(offline));
       clearTimeout(timer);
       socket.onopen = null;
       // Takes over the handlers now: messages right behind this one arrive before an await would continue.
-      auth.resolve({ bridge: session(socket, tools, disconnected), resume });
+      auth.resolve({ bridge: session(socket, tools, disconnected) });
     } catch {
       auth.reject(new Error(offline));
     }
@@ -89,9 +69,8 @@ export async function connectSocket(socket: WebSocket, token: string, disconnect
   }
 }
 
-function session(socket: WebSocket, tools: Tools | undefined, disconnected: (updating: boolean) => void): Bridge {
+function session(socket: WebSocket, tools: Tools | undefined, disconnected: () => void): Bridge {
   let nextId = 0;
-  let updating = false;
   const pending = new Map<number, PromiseWithResolvers<unknown>>();
   const listeners = new Set<(message: Push) => void>();
   const lost = new Error(tools ? 'Disconnected from Arkride desktop.' : 'Disconnected from Arkride.');
@@ -100,7 +79,7 @@ function session(socket: WebSocket, tools: Tools | undefined, disconnected: (upd
     pending.clear();
     listeners.clear();
     tools?.stop();
-    disconnected(updating);
+    disconnected();
   };
   async function runTool(id: number, args: unknown) {
     if (!tools) return socket.close();
@@ -124,10 +103,7 @@ function session(socket: WebSocket, tools: Tools | undefined, disconnected: (upd
       for (const listener of listeners) listener(message.push);
       return;
     }
-    if (message?.updating) {
-      updating = true;
-      return;
-    }
+    if (typeof message?.control === 'boolean') return tools?.setControl(message.control);
     if (message?.tool) return void runTool(message.tool.id, message.tool.args);
     if (message?.toolCancel !== undefined) return tools?.cancel(message.toolCancel);
     const request = pending.get(message?.id);

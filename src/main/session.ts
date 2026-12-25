@@ -418,6 +418,14 @@ export class Session {
     return [...this.#agents.values()].map(({ meta, transcript }) => ({ meta, items: transcript.items }));
   }
 
+  get todos() {
+    return this.#state.todos;
+  }
+
+  get requests() {
+    return this.#state.requests;
+  }
+
   get needsInput() {
     return this.#state.requests.length > 0 || [...this.#agents.values()].some(({ meta }) => meta.kind === 'webui' && meta.status === 'waiting');
   }

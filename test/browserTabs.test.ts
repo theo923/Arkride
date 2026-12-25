@@ -10,9 +10,10 @@ test('the tab list follows the browser, leaves out pages agents cannot use and k
   const asked: PromiseWithResolvers<object[]>[] = [];
   Object.assign(globalThis, {
     chrome: {
+      windows: { onFocusChanged: event },
       tabs: {
         query: ({ active }: { active?: boolean }) => {
-          if (active) return Promise.resolve([page(2, '')]);
+          if (active) return Promise.resolve([page(current, '')]);
           asked.push(Promise.withResolvers());
           return asked.at(-1)!.promise;
         },
@@ -24,6 +25,7 @@ test('the tab list follows the browser, leaves out pages agents cannot use and k
     },
   });
 
+  let current = 2;
   const browser = watchTabs();
   let changes = 0;
   let changed = Promise.withResolvers<void>();
@@ -57,4 +59,16 @@ test('the tab list follows the browser, leaves out pages agents cannot use and k
   await new Promise(setImmediate);
   assert.equal(browser.tabs(), same);
   assert.equal(changes, 2);
+  current = 4;
+  changed = Promise.withResolvers();
+  events[4]!();
+  asked[5]!.resolve([...tabs, { ...page(4, 'https://example.org/'), windowId: 2 }]);
+  await changed.promise;
+  assert.deepEqual(
+    browser
+      .tabs()
+      .filter(tab => tab.current)
+      .map(tab => tab.id),
+    [4],
+  );
 });
