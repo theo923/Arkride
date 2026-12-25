@@ -1,5 +1,6 @@
 import type { Root } from 'react-dom/client';
 import { App } from './App.tsx';
+import { DialogHost } from './Dialogs.tsx';
 import { call, start } from './store.ts';
 import './styles.css';
 
@@ -13,6 +14,12 @@ export function mount(root: Root) {
     void call('openLink', link.href);
   });
 
-  root.render(<App />);
+  // Beside the app, not in it: a question can come while it shows nothing yet, or onboarding.
+  root.render(
+    <>
+      <App />
+      <DialogHost />
+    </>,
+  );
   void start();
 }

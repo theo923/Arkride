@@ -96,4 +96,4 @@ For maintainers.
 3. The release workflow checks the tag, runs `npm run verify`, builds the Windows and macOS installers and creates a draft release with them, `SHA256SUMS` and generated notes.
 4. Test the installers, then publish the draft.
 
-The release notes are the changelog, so there is no CHANGELOG file. With the first release, update the statements in the README that no downloads are published.
+The release notes are the changelog, so there is no CHANGELOG file.

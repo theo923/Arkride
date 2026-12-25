@@ -39,6 +39,7 @@ import { clampReportMinutes, clampTokenCheck, clampWorkers } from '../shared/lim
 import { listMcp, type McpFiles, projectMcpFile, removeMcp, saveMcp, setMcpEnabled, userMcpFile } from './mcp.ts';
 import { adoptLoginPath, findOmp, listCommands, listModels, readQuota } from './omp.ts';
 import { appendLog, createSaver } from './persist.ts';
+import { resendDialogs, resolveDialog, showDialog } from './dialogs.ts';
 import { chooseWork, closeWork, requireReview } from './openItems.ts';
 import { conflictPrompt, type MergeToolArgs } from './prompt.ts';
 import { cleanFallbacks, toggled } from './accountAccess.ts';
@@ -149,16 +150,16 @@ function reveal() {
 async function confirmQuit() {
   const busy = work().length;
   if (busy) {
-    reveal(); // A dialog without a window can open behind the others.
-    const { response } = await dialog.showMessageBox(window!, {
-      type: 'question',
+    reveal(); // The question is asked in the window.
+    const choice = await showDialog(window, {
+      id: randomUUID(),
       buttons: ['Stop and quit', 'Keep running'],
-      defaultId: 1,
+      primary: 1,
       cancelId: 1,
       message: busy === 1 ? 'A session is still working' : `${busy} sessions are still working`,
       detail: 'Quitting stops the orchestrator and its workers. You can resume from the saved transcript.',
     });
-    if (response === 1) return;
+    if (choice === 1) return;
   }
   app.quit();
 }
@@ -226,8 +227,12 @@ const saver = createSaver(
   () => store.save(),
   error => {
     appendLog(store.folder, forLog(`Could not save: ${error.message}`));
-    void dialog.showMessageBox({
-      type: 'error',
+    // It can fail while the window is away. Not one to bring back once a quit is under way.
+    if (!quitting) reveal();
+    void showDialog(window, {
+      id: randomUUID(),
+      kind: 'error',
+      buttons: ['OK'],
       message: 'Arkride cannot save its data',
       detail: `${error.message}\n\nIt keeps trying. Changes made since the last save are lost if it has not succeeded when you quit.`,
     });
@@ -909,16 +914,13 @@ const handlers = {
       // The same name elsewhere may be another project altogether.
       const count = found.entry.sessions.length;
       const choice = found.moved
-        ? (
-            await dialog.showMessageBox(window!, {
-              type: 'question',
-              message: `Restore the archived project “${found.entry.project.name}”?`,
-              detail: `It was at ${found.entry.project.path}. Its ${count} ${count === 1 ? 'session' : 'sessions'} would now work in ${path}.`,
-              buttons: ['Restore', 'Add as new', 'Cancel'],
-              cancelId: 2,
-              noLink: true,
-            })
-          ).response
+        ? await showDialog(window, {
+            id: randomUUID(),
+            message: `Restore the archived project “${found.entry.project.name}”?`,
+            detail: `It was at ${found.entry.project.path}. Its ${count} ${count === 1 ? 'session' : 'sessions'} would now work in ${path}.`,
+            buttons: ['Restore', 'Add as new', 'Cancel'],
+            cancelId: 2,
+          })
         : 0;
       if (choice === 2) return null;
       if (choice === 0) return restoreProject(found.entry, path, found.moved);
@@ -1234,6 +1236,9 @@ const handlers = {
     const path = picked.filePaths[0];
     if (path) await handlers.saveSettings({ ...store.data.settings, ompPath: path }, '');
   },
+  dialogResponse(id: string, choice: number) {
+    resolveDialog(id, choice);
+  },
   openLink(url: string) {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
   },
@@ -1323,6 +1328,8 @@ function createWindow() {
     return { action: 'deny' };
   });
   window.webContents.on('will-navigate', event => event.preventDefault());
+  const loaded = window;
+  window.webContents.on('dom-ready', () => resendDialogs(loaded));
   background = new Background(window, work, () => void confirmQuit());
   window.on('close', event => {
     // An update asked first, in the window.
@@ -1413,8 +1420,10 @@ else {
     const { damaged } = store;
     if (damaged) {
       window!.once('ready-to-show', () => {
-        void dialog.showMessageBox(window!, {
-          type: 'warning',
+        void showDialog(window, {
+          id: randomUUID(),
+          kind: 'warning',
+          buttons: ['OK'],
           message: 'Arkride could not read its saved data, so it starts empty',
           detail: `The damaged file was kept as:\n${damaged}`,
         });

@@ -19,6 +19,7 @@ import type {
   WebuiCatalog,
 } from '../shared/types.ts';
 import { forgetChat, keepSessions, remember, views } from './chatMemory.ts';
+import { pushDialog } from './dialogQueue.ts';
 import { dropDrafts, holdDraftTiles } from './drafts.ts';
 import { addSent, recallList } from './recall.ts';
 import { sidebarSessions } from './sessionOrder.ts';
@@ -499,6 +500,8 @@ export async function start() {
       set({ quota: message.quota });
     } else if (message.type === 'update') {
       set({ update: message.update });
+    } else if (message.type === 'dialog') {
+      pushDialog(message.dialog);
     } else if (message.type === 'recheck') {
       if (state.setup !== 'ready') void checkSetup(true);
     } else if (message.type === 'ompChanged') {

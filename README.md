@@ -55,7 +55,7 @@ npm ci
 npm start
 ```
 
-There are no published downloads yet. `npm run dist` builds installers into `release/`; use `npm run dist:public` for ones to share.
+Installers for Windows and macOS are on the [releases page](https://github.com/theo923/Arkride/releases). `npm run dist` builds your own into `release/`; use `npm run dist:public` for ones to share.
 
 ## Documentation
 

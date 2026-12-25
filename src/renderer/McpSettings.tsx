@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { McpList, McpServer, McpTransport } from '../shared/types.ts';
 import { Frame } from './CommandDialogs.tsx';
+import { askDialog } from './dialogQueue.ts';
 import { Icon } from './Icon.tsx';
 import { serverInput } from './mcpForm.ts';
 import { errorText, useStore } from './store.ts';
@@ -54,7 +55,8 @@ function ServerEditor({ server, servers, projectId, onSaved, onClose }: EditorPr
     if (busy) return;
     try {
       if (remove && server) {
-        if (!confirm(`Remove “${server.name}” from ${SCOPE[server.scope]}?`)) return;
+        const choice = await askDialog({ message: `Remove “${server.name}” from ${SCOPE[server.scope]}?`, buttons: ['Cancel', 'Remove'], primary: 1 });
+        if (choice !== 1) return;
         setBusy(true);
         onSaved(await window.arkride.call('mcpRemove', projectId, server.scope, server.name));
       } else {

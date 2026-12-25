@@ -25,6 +25,7 @@ import { Icon, StatusGlyph } from './Icon.tsx';
 import { Markdown } from './Markdown.tsx';
 import { Menu } from './Menu.tsx';
 import { AdvisorDialog } from './AdvisorDialog.tsx';
+import { askDialog } from './dialogQueue.ts';
 import { Frame, HotkeysDialog, ResumeDialog } from './CommandDialogs.tsx';
 import { WorkspaceReviewDialog } from './WorkspaceReview.tsx';
 import { OpenCount, OpenItems, useWorkReview } from './OpenItems.tsx';
@@ -74,9 +75,13 @@ import { Transcript, WorkerChip, useKeptTop } from './Transcript.tsx';
 function RemoveSessionDialog() {
   const entry = useStore(state => state.removeConfirmation);
   const dialog = useRef<HTMLDialogElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (entry) dialog.current?.showModal();
+    if (!entry) return;
+    dialog.current?.showModal();
+    // Not the header's close button, which comes first.
+    cancel.current?.focus();
   }, [entry]);
 
   if (!entry) return null;
@@ -87,16 +92,16 @@ function RemoveSessionDialog() {
   };
 
   return createPortal(
-    <dialog ref={dialog} className="remove-session-dialog" aria-labelledby="remove-session-title" aria-describedby="remove-session-description" onClose={close}>
+    <dialog ref={dialog} className="app-dialog" aria-labelledby="remove-session-title" aria-describedby="remove-session-description" onClose={close}>
       <header>
         <span id="remove-session-title">Arkride</span>
-        <button className="icon-button quiet" type="button" aria-label="Cancel" onClick={() => dialog.current?.close()}>
+        <button className="icon-button" type="button" aria-label="Cancel" onClick={() => dialog.current?.close()}>
           <Icon name="close" />
         </button>
       </header>
       <p id="remove-session-description">Remove this session and its isolated copy? Changes you have not finalized are lost.</p>
       <footer>
-        <button type="button" onClick={() => dialog.current?.close()}>
+        <button ref={cancel} type="button" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
         <button className="primary" type="button" onClick={remove}>
@@ -119,14 +124,15 @@ const NO_COMMANDS: CommandInfo[] = [];
 const useCommands = () => useStore(state => state.commands[state.projectId ?? '']) ?? NO_COMMANDS;
 
 /** Removal stops the worker and the ones it started, so ask while any of them works. */
-function removeWorker(session: SessionSnapshot, id: string) {
+async function removeWorker(session: SessionSnapshot, id: string) {
   const busy = shownWorkers(session).some(({ meta }) => (meta.id === id || meta.id.startsWith(`${id}.`)) && isActive(meta.status));
-  if (!busy || confirm(`${workerPath(id)} is still working. Stop it and remove it?`)) void call('removeWorker', session.id, id).then(() => forgetWorker(session.id, id));
+  if (busy && (await askDialog({ message: `${workerPath(id)} is still working. Stop it and remove it?`, buttons: ['Cancel', 'Remove worker'], primary: 1 })) !== 1) return;
+  void call('removeWorker', session.id, id).then(() => forgetWorker(session.id, id));
 }
 
 function RemoveWorker({ session, id, quiet }: { session: SessionSnapshot; id: string; quiet?: boolean }) {
   return (
-    <button className={quiet ? 'icon-button quiet' : 'icon-button'} aria-label={`Remove ${workerPath(id)}`} title="Remove this worker from the session" onClick={() => removeWorker(session, id)}>
+    <button className={quiet ? 'icon-button quiet' : 'icon-button'} aria-label={`Remove ${workerPath(id)}`} title="Remove this worker from the session" onClick={() => void removeWorker(session, id)}>
       <Icon name="close" />
     </button>
   );
@@ -239,8 +245,11 @@ function UpdateButton() {
   const update = useStore(state => state.update);
   const [applying, setApplying] = useState(false);
   if (!update?.available) return null;
-  const apply = () => {
-    if (update.busy && !confirm('Work is still running. Updating stops it and drops queued messages; history is kept.')) return;
+  const apply = async () => {
+    if (update.busy) {
+      const choice = await askDialog({ message: 'Work is still running.', detail: 'Updating stops it and drops queued messages; history is kept.', buttons: ['Cancel', 'Update'], primary: 1 });
+      if (choice !== 1) return;
+    }
     setApplying(true);
     // `call` shows the error; on success the app restarts, or on macOS quits with the new disk image open.
     call('applyUpdate').catch(() => setApplying(false));
@@ -250,7 +259,7 @@ function UpdateButton() {
       className="primary update"
       title={update.needsRebuild ? 'The code changed since this build' : update.builtAt === undefined ? undefined : `New build from ${new Date(update.builtAt).toLocaleString()}`}
       disabled={applying}
-      onClick={apply}
+      onClick={() => void apply()}
     >
       {update.needsRebuild ? (applying ? 'Rebuilding…' : 'Rebuild & restart') : applying ? 'Updating…' : MAC && update.mode === 'installed' ? 'Quit and open update' : 'Update Arkride'}
     </button>
@@ -458,9 +467,12 @@ function Sidebar({ onLeave }: { onLeave?: () => void }) {
   const leaveProject = (id: string) => {
     if (projectId === id) set({ projectId: null, sessionId: null, session: null });
   };
-  const archiveProject = (project: Project) => {
+  const archiveProject = async (project: Project) => {
     const working = app.sessions.some(entry => entry.projectId === project.id && (isActive(entry.status) || entry.needsInput));
-    if (working && !confirm(`Archive ${project.name}?\n\nIts sessions that are still working will be stopped.`)) return;
+    if (working) {
+      const choice = await askDialog({ message: `Archive ${project.name}?`, detail: 'Its sessions that are still working will be stopped.', buttons: ['Cancel', 'Archive'], primary: 1 });
+      if (choice !== 1) return;
+    }
     void call('archiveProject', project.id).then(() => notify(`Archived ${project.name}. Add its folder again to restore it.`));
     leaveProject(project.id);
   };
@@ -548,11 +560,15 @@ function Sidebar({ onLeave }: { onLeave?: () => void }) {
       </div>
     );
   };
-  const removeProject = (project: Project) => {
+  const removeProject = async (project: Project) => {
     const copies = app.sessions.some(entry => entry.projectId === project.id && entry.hasCopy) ? ' Its isolated copies are removed too: changes you have not finalized are lost.' : '';
-    if (confirm(`Remove ${project.name} from Arkride?\n\nIts sessions leave this list. The folder and omp's transcripts stay on disk.${copies}`)) {
-      void call('removeProject', project.id).then(() => leaveProject(project.id));
-    }
+    const choice = await askDialog({
+      message: `Remove ${project.name} from Arkride?`,
+      detail: `Its sessions leave this list. The folder and omp's transcripts stay on disk.${copies}`,
+      buttons: ['Cancel', 'Remove project'],
+      primary: 1,
+    });
+    if (choice === 1) void call('removeProject', project.id).then(() => leaveProject(project.id));
   };
   return (
     <nav className="sidebar" aria-label="Projects">

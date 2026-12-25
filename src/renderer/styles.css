@@ -851,32 +851,35 @@ input[type=checkbox], input[type=radio] { accent-color: var(--accent); }
 /* Beside an error, not over it: finalizing several sessions reports both. */
 .error-bar ~ .notice-bar { top: auto; bottom: 16px; }
 
-.remove-session-dialog {
+/* Questions and notices */
+.app-dialog {
   width: min(520px, calc(100vw - 32px));
   max-width: none;
   padding: 0;
   overflow: hidden;
   color: var(--fg);
-  background: var(--panel);
+  background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 10px;
 }
-.remove-session-dialog::backdrop { background: rgb(0 0 0 / .65); }
-.remove-session-dialog header {
+.app-dialog::backdrop { background: rgb(0 0 0 / .65); }
+.app-dialog header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 10px 14px;
-  background: var(--raised);
+  background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
-.remove-session-dialog p { margin: 0; padding: 20px 16px; }
-.remove-session-dialog footer {
+.app-dialog p { margin: 0; padding: 20px 16px; white-space: pre-line; overflow-wrap: anywhere; }
+.app-dialog p:has(+ p) { padding-bottom: 8px; }
+.app-dialog p + p { padding-top: 0; }
+.app-dialog footer {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
   padding: 12px 14px;
-  background: var(--raised);
+  background: var(--bg);
   border-top: 1px solid var(--line);
 }
 
@@ -1055,7 +1058,7 @@ input[type=checkbox], input[type=radio] { accent-color: var(--accent); }
   .model-popover { max-height: calc(100vh - 16px); overflow-y: auto; }
   .commands .command-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .settings, .settings.advisor, .settings.review { width: calc(100vw - 16px); max-width: none; }
-  .remove-session-dialog { width: calc(100vw - 16px); }
+  .app-dialog { width: calc(100vw - 16px); }
   .settings header { padding-inline: 14px; }
   .settings-body, .dialog-actions { padding-inline: 14px; }
   .settings .advisor-pair, .mcp-kind, .webui-connection, .webui-options { grid-template-columns: minmax(0, 1fr); }
