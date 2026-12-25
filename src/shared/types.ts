@@ -539,5 +539,5 @@ export type Push =
 /** What the user still has to do before omp works: `install` it, or connect a model `provider`. */
 export type SetupState = 'ready' | 'install' | 'provider';
 
-/** omp's own installer: PowerShell on Windows, a shell on macOS. */
-export const installCommand = (mac: boolean) => (mac ? 'curl -fsSL https://omp.sh/install | sh' : 'irm https://omp.sh/install.ps1 | iex');
+/** omp's own installer: PowerShell on Windows, a shell on macOS and Linux. */
+export const installCommand = (windows: boolean) => (windows ? 'irm https://omp.sh/install.ps1 | iex' : 'curl -fsSL https://omp.sh/install | sh');

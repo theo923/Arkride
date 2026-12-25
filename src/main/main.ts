@@ -59,6 +59,7 @@ app.setPath('userData', process.env.ARKRIDE_DATA || adoptDataFolder(app.getPath(
 const workspaces = new Workspaces(join(app.getPath('userData'), 'workspaces'));
 
 const MAC = process.platform === 'darwin';
+const WINDOWS = process.platform === 'win32';
 const PAGE = join(__dirname, '../renderer/index.html');
 const MODEL_DATES: Record<string, string> = JSON.parse(readFileSync(join(__dirname, 'model-dates.json'), 'utf8'));
 const QUOTA_EVERY_MS = 60_000;
@@ -1227,17 +1228,16 @@ const handlers = {
       store.data.settings.ompPath = '';
       changed();
     }
-    openTerminal(installCommand(MAC), () => push({ type: 'recheck' }));
+    openTerminal(installCommand(WINDOWS), () => push({ type: 'recheck' }));
   },
   signIn() {
     openTerminal(loginCommand(host.omp), () => push({ type: 'recheck' }));
   },
   async pickOmp() {
     reveal();
-    // The usual macOS install folders are hidden ones.
     const picked = await dialog.showOpenDialog(
       window!,
-      MAC ? { title: 'Find omp', properties: ['openFile', 'showHiddenFiles'] } : { title: 'Find omp.exe', properties: ['openFile'], filters: [{ name: 'omp', extensions: ['exe'] }] },
+      WINDOWS ? { title: 'Find omp.exe', properties: ['openFile'], filters: [{ name: 'omp', extensions: ['exe'] }] } : { title: 'Find omp', properties: ['openFile', 'showHiddenFiles'] },
     );
     const path = picked.filePaths[0];
     if (path) await handlers.saveSettings({ ...store.data.settings, ompPath: path }, '');
@@ -1365,6 +1365,8 @@ function createWindow() {
   // macOS has one menu for the whole app, set at start.
   if (!MAC) window.setMenu(null);
   window.on('closed', () => (window = null));
+  // The virtual desktop has no taskbar to restore a minimized window.
+  if (process.platform === 'linux') window.on('minimize', () => window?.restore());
   window.once('ready-to-show', () => window?.show());
   window.on('focus', refreshStaleQuota);
   window.on('show', refreshStaleQuota);
@@ -1381,6 +1383,8 @@ function createWindow() {
     // An update asked first, in the window.
     if (quitting || (updating && !building) || !work().length) return;
     event.preventDefault();
+    // The container desktop has no tray to bring a hidden window back.
+    if (process.platform === 'linux') return void confirmQuit();
     // Hidden while full screen, a macOS window leaves a black screen behind.
     if (MAC && window!.isFullScreen()) {
       window!.once('leave-full-screen', () => background!.hide());
