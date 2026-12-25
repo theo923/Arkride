@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Container version="2">
-  <Name>arkride</Name>
+  <Name>Arkride</Name>
   <Repository>localhost/arkride:local</Repository>
   <Network>bridge</Network>
   <Shell>bash</Shell>
