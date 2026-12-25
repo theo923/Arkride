@@ -95,6 +95,8 @@ Arkride must be running. Turning the setting off or quitting disconnects the pho
 
 ## Privacy and security
 
+For [Docker on Unraid](../README.md#docker-on-unraid), the container also serves a password-protected desktop over HTTPS. The desktop sandbox and keyring protections below do not apply there. Agents run on the NAS inside the container, not on the computer viewing it.
+
 What the Arkride code does:
 
 - **Local listeners.** There are two, each on `127.0.0.1` on a random port. The browser bridge starts when you pair, accepts only the extension's origin, and requires a random token. The Orbit bridge runs while **Let Orbit use these sessions** is on, refuses web pages, and requires a random token that changes at every start. Arkride keeps it in `orbit.json` in its data folder, so any program running as you can read it and control your sessions. Orbit itself decides what reaches your phone.
@@ -106,7 +108,7 @@ omp sends your prompts and the code it reads to the model providers you choose, 
 
 ## Limitations
 
-- No omp version is pinned, so an omp update can change or break behavior.
+- Outside Docker, no omp version is pinned, so an omp update can change or break behavior.
 - Unless a session is isolated, its workers change your project folder directly.
 - Some omp terminal commands are unavailable or open in a separate terminal window.
 - macOS builds are signed ad hoc and not notarized.
