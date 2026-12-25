@@ -295,8 +295,8 @@ function unfold(id: string | null) {
 }
 
 /** Picks a folder to add, which may bring an archived project back, and shows it. */
-export async function addProject() {
-  const id = await call('addProject');
+export async function addProject(folder?: string) {
+  const id = folder === undefined ? await call('addProject') : await call('addProject', folder);
   if (id) {
     unfold(id);
     openProject(id);

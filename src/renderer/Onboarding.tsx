@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useState } from 'react';
 import logo from '../../build/icon.png?inline';
 import { installCommand, type SetupState } from '../shared/types.ts';
-import { WINDOWS } from './platform.ts';
+import { WEB, WINDOWS } from './platform.ts';
 import { call, checkSetup, enterApp, useStore } from './store.ts';
 import { WorkerLimit } from './WorkerLimit.tsx';
 import { WorkplaceChoice } from './WorkplaceChoice.tsx';
@@ -44,32 +44,53 @@ export function Onboarding({ setup }: { setup: Exclude<SetupState, 'ready'> | 'w
         <div className="onboarding-body">
           <img src={logo} alt="" width={56} height={56} />
           <h1>Set up Arkride</h1>
-          <p className="faint">Arkride runs its agents with omp, a coding agent on your computer. Setup takes three steps, and you can change your choices later in Settings.</p>
+          <p className="faint">
+            {WEB
+              ? 'Arkride runs omp on your server. Every browser signed in here shares its projects and sessions.'
+              : 'Arkride runs its agents with omp, a coding agent on your computer. Setup takes three steps, and you can change your choices later in Settings.'}
+          </p>
           <div className="onboarding-choice">
             <WorkplaceChoice value={!!settings.defaults.isolated} onChange={isolated => void call('saveSettings', { ...settings, defaults: { ...settings.defaults, isolated } }, '')} />
           </div>
           <ol>
             <Step number={1} title="Install omp" state={install ? 'current' : 'done'}>
-              <p>Run this in {WINDOWS ? 'PowerShell' : 'Terminal'}, or let Arkride open a window that runs it.</p>
-              <div className="row command">
-                <code>{INSTALL}</code>
-                <button onClick={() => void navigator.clipboard.writeText(INSTALL).then(() => setCopied(true))}>{copied ? 'Copied' : 'Copy'}</button>
-              </div>
-              <div className="row">
-                <button className="primary" onClick={() => void call('installOmp')}>
-                  Install omp
-                </button>
-                <button onClick={() => void call('pickOmp').then(() => checkSetup(true))}>I already have {WINDOWS ? 'omp.exe' : 'omp'}</button>
-              </div>
-              {ompPath && <p className="faint">Settings point to {ompPath}, where there is no omp.</p>}
+              {WEB ? (
+                <p>omp is missing. Check the container image and the omp path in Settings.</p>
+              ) : (
+                <>
+                  <p>Run this in {WINDOWS ? 'PowerShell' : 'Terminal'}, or let Arkride open a window that runs it.</p>
+                  <div className="row command">
+                    <code>{INSTALL}</code>
+                    <button onClick={() => void navigator.clipboard.writeText(INSTALL).then(() => setCopied(true))}>{copied ? 'Copied' : 'Copy'}</button>
+                  </div>
+                  <div className="row">
+                    <button className="primary" onClick={() => void call('installOmp')}>
+                      Install omp
+                    </button>
+                    <button onClick={() => void call('pickOmp').then(() => checkSetup(true))}>I already have {WINDOWS ? 'omp.exe' : 'omp'}</button>
+                  </div>
+                  {ompPath && <p className="faint">Settings point to {ompPath}, where there is no omp.</p>}
+                </>
+              )}
             </Step>
             <Step number={2} title="Connect a model provider" state={install ? 'pending' : workers ? 'done' : 'current'}>
-              <p>Sign in to a provider in the window that opens, then close it.</p>
-              <div className="row">
-                <button className="primary" onClick={() => void call('signIn')}>
-                  Sign in
-                </button>
-              </div>
+              {WEB ? (
+                <>
+                  <p>Run this in the Unraid terminal, then select Check again. Use an API key or device sign-in.</p>
+                  <div className="row command">
+                    <code>docker exec -it Arkride arkride-login</code>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p>Sign in to a provider in the window that opens, then close it.</p>
+                  <div className="row">
+                    <button className="primary" onClick={() => void call('signIn')}>
+                      Sign in
+                    </button>
+                  </div>
+                </>
+              )}
             </Step>
             <Step number={3} title="Choose how many workers" state={workers ? 'current' : 'pending'}>
               <WorkerLimit value={settings.maxWorkers} onChange={maxWorkers => void call('saveSettings', { ...settings, maxWorkers }, '')} />

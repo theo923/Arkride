@@ -3,7 +3,6 @@ services:
     build: .
     hostname: arkride
     restart: unless-stopped
-    shm_size: 512m
     environment:
       USER_ID: ${ARKRIDE_UID:-99}
       GROUP_ID: ${ARKRIDE_GID:-100}

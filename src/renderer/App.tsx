@@ -32,7 +32,7 @@ import { OpenCount, OpenItems, useWorkReview } from './OpenItems.tsx';
 import { Request } from './Requests.tsx';
 import { Settings } from './Settings.tsx';
 import { Onboarding } from './Onboarding.tsx';
-import { MAC } from './platform.ts';
+import { MAC, WEB } from './platform.ts';
 import {
   call,
   commandProblem,
@@ -71,6 +71,91 @@ import {
 } from './store.ts';
 import { workerName, workerPath } from './workerName.ts';
 import { Transcript, WorkerChip, useKeptTop } from './Transcript.tsx';
+
+function AddProject({ sidebar, onLeave }: { sidebar?: boolean; onLeave?: () => void }) {
+  const [choosing, setChoosing] = useState(false);
+  const [folders, setFolders] = useState<string[]>([]);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const field = useRef<HTMLInputElement>(null);
+  const list = useId();
+
+  useEffect(() => {
+    if (!choosing) return;
+    dialog.current!.showModal();
+    field.current!.focus();
+    void window.arkride.call('projectFolders').then(setFolders, reason => setError(errorText(reason)));
+  }, [choosing]);
+
+  const add = async (folder?: string) => {
+    setBusy(true);
+    try {
+      if (await addProject(folder)) {
+        setChoosing(false);
+        onLeave?.();
+      }
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <button
+        className={sidebar ? 'icon-button' : 'primary'}
+        aria-label={sidebar ? 'Add project' : undefined}
+        title={sidebar ? 'Add project' : undefined}
+        onClick={() => {
+          setError('');
+          if (WEB) setChoosing(true);
+          else void add();
+        }}
+      >
+        {sidebar ? <Icon name="plus" /> : 'Choose a folder'}
+      </button>
+      {choosing &&
+        createPortal(
+          <dialog className="app-dialog" ref={dialog} aria-label="Add a project" onClose={() => setChoosing(false)}>
+            <form
+              onSubmit={event => {
+                event.preventDefault();
+                void add(field.current!.value);
+              }}
+            >
+              <header>Add a project</header>
+              <div className="web-folder">
+                <label>
+                  Server folder under /projects
+                  <input required ref={field} type="text" placeholder="project or team/project" list={list} autoComplete="off" />
+                </label>
+                <datalist id={list}>
+                  {folders.map(folder => (
+                    <option key={folder} value={folder} />
+                  ))}
+                </datalist>
+                {error && (
+                  <span className="error-text" role="alert">
+                    {error}
+                  </span>
+                )}
+              </div>
+              <footer>
+                <button type="button" onClick={() => dialog.current!.close()}>
+                  Cancel
+                </button>
+                <button type="submit" className="primary" disabled={busy}>
+                  Add project
+                </button>
+              </footer>
+            </form>
+          </dialog>,
+          document.body,
+        )}
+    </>
+  );
+}
 
 function RemoveSessionDialog() {
   const entry = useStore(state => state.removeConfirmation);
@@ -596,10 +681,12 @@ function Sidebar({ onLeave }: { onLeave?: () => void }) {
                 {calling && mark(calling)}
                 {!open && <OpenCount count={entries.reduce((count, entry) => count + (entry.openItems?.length ?? 0), 0)} />}
                 <Menu icon="more" label={`More actions for ${project.name}`} title="More actions" className="quiet">
-                  <button role="menuitem" onClick={() => void call('openProject', project.id)}>
-                    <Icon name="folder" />
-                    Open folder
-                  </button>
+                  {!WEB && (
+                    <button role="menuitem" onClick={() => void call('openProject', project.id)}>
+                      <Icon name="folder" />
+                      Open folder
+                    </button>
+                  )}
                   <button role="menuitem" onClick={() => archiveProject(project)}>
                     <Icon name="archive" />
                     Archive project
@@ -620,18 +707,7 @@ function Sidebar({ onLeave }: { onLeave?: () => void }) {
       <QuotaPanel />
       <div className="sidebar-foot">
         <UpdateButton />
-        <button
-          className="icon-button"
-          aria-label="Add project"
-          title="Add project"
-          onClick={() =>
-            void addProject().then(id => {
-              if (id) onLeave?.();
-            })
-          }
-        >
-          <Icon name="plus" />
-        </button>
+        <AddProject sidebar onLeave={onLeave} />
         <button
           className="icon-button settings"
           aria-label="Settings"
@@ -1409,9 +1485,7 @@ export function App() {
           <section className="start">
             <h1>Add a project to begin</h1>
             <p>Pick a folder. The orchestrator and its workers will run inside it.</p>
-            <button className="primary" onClick={() => void addProject()}>
-              Choose a folder
-            </button>
+            <AddProject />
           </section>
         )}
       </main>

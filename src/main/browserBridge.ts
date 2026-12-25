@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
-import { createServer, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import manifest from '../extension/manifest.json' with { type: 'json' };
 import { BROWSER_MAX_REQUEST_BYTES, type BrowserToolArgs, type BrowserToolContent, HANDOVER_MS } from '../shared/browser.ts';
@@ -102,14 +103,7 @@ export class BrowserBridge {
         return socket.destroy();
       this.#ws.handleUpgrade(request, socket, head, client => {
         socket.emit('upgradeAccepted');
-        // Limit fragmented handshakes before ws assembles a full message.
-        let bytes = 0;
-        const limit = (chunk: Buffer) => {
-          bytes += chunk.length;
-          if (bytes > 4096) client.close(1008);
-        };
-        socket.prependListener('data', limit);
-        this.#accept(client, () => socket.off('data', limit));
+        this.#accept(client, socket);
       });
     });
     server.on('error', () => {
@@ -187,11 +181,29 @@ export class BrowserBridge {
     for (const socket of this.#ws.clients) socket.terminate();
   }
 
-  #accept(socket: WebSocket, authenticated: () => void) {
-    const timer = setTimeout(() => socket.terminate(), authTimeout);
+  /** No ambient NAS cookies: the first frame must carry a valid tab session. */
+  acceptWeb(request: IncomingMessage, stream: Duplex, head: Buffer, authorize: (token: string) => number) {
+    if (this.#ws.clients.size - this.connected >= 8) return stream.destroy();
+    this.#ws.handleUpgrade(request, stream, head, socket => {
+      this.#accept(socket, stream, authorize);
+    });
+  }
+
+  #accept(socket: WebSocket, stream: Duplex, authorize?: (token: string) => number) {
+    // Bound fragmented handshakes before ws assembles a full message.
+    let bytes = 0;
+    const limit = (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > 4096) socket.terminate();
+    };
+    stream.prependListener('data', limit);
+    let heartbeat: NodeJS.Timeout | undefined;
+    let timer = setTimeout(() => socket.terminate(), authTimeout);
     socket.on('error', () => socket.terminate());
     socket.once('close', () => {
       clearTimeout(timer);
+      clearInterval(heartbeat);
+      stream.off('data', limit);
       this.#paired.delete(socket);
       for (const tool of this.#tools.values()) if (tool.socket === socket) tool.reject(new Error('The Arkride side panel was closed'));
     });
@@ -207,10 +219,17 @@ export class BrowserBridge {
         return socket.close(1008);
       }
       if (!paired) {
-        const resume = this.#authenticate(message?.token);
+        const token = message?.token;
+        const expiry = authorize && typeof token === 'string' ? authorize(token) : 0;
+        const resume = authorize ? (expiry > Date.now() ? token : null) : this.#authenticate(token);
         if (!resume) return socket.close(1008);
         clearTimeout(timer);
-        authenticated();
+        stream.off('data', limit);
+        if (authorize) {
+          timer = setTimeout(() => socket.close(1008), expiry - Date.now());
+          // Keep idle workspaces connected through reverse proxies.
+          heartbeat = setInterval(() => socket.ping(), 25_000);
+        }
         this.#paired.add(socket);
         send(socket, JSON.stringify({ ready: true, resume }));
         this.#onConnect();

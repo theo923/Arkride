@@ -1,6 +1,9 @@
-import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, screen, shell } from 'electron';
+import type * as ElectronRuntime from 'electron';
+import type * as TrayRuntime from './background.ts';
+import { projectFolder, startWeb, webCipher } from './web.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -12,6 +15,7 @@ import type {
   AppSnapshot,
   Assignment,
   CommandInfo,
+  DialogRequest,
   ImageAttachment,
   McpScope,
   McpServerInput,
@@ -30,7 +34,7 @@ import type {
 } from '../shared/types.ts';
 import { installCommand } from '../shared/types.ts';
 import { readAdvisorFile, saveAdvisorFile, watchdogFiles } from './advisor.ts';
-import { allowNotifications, Background, notify, type Work } from './background.ts';
+import type { Background, Work } from './background.ts';
 import { BrowserBridge, dispatch } from './browserBridge.ts';
 import { OrbitBridge, type OrbitHost } from './orbitBridge.ts';
 import { adoptDataFolder, dropWebuiModels } from './migrate.ts';
@@ -40,7 +44,7 @@ import { clampReportMinutes, clampTokenCheck, clampWorkers } from '../shared/lim
 import { listMcp, type McpFiles, projectMcpFile, removeMcp, saveMcp, setMcpEnabled, userMcpFile } from './mcp.ts';
 import { adoptLoginPath, findOmp, listCommands, listModels, readQuota } from './omp.ts';
 import { appendLog, createSaver } from './persist.ts';
-import { resendDialogs, resolveDialog, showDialog } from './dialogs.ts';
+import { pendingDialogs, queueDialog, resendDialogs, resolveDialog, showDialog } from './dialogs.ts';
 import { chooseWork, closeWork, requireReview } from './openItems.ts';
 import { conflictPrompt, type MergeToolArgs } from './prompt.ts';
 import { cleanFallbacks, toggled } from './accountAccess.ts';
@@ -53,10 +57,16 @@ import { forLog, OpenWebUI } from './webui.ts';
 import { type Applied, type Workspace, Workspaces } from './workspace.ts';
 import { type ArchivedProject, findArchived } from './archive.ts';
 
-// Tests point this at a temporary folder so they never touch real sessions.
-app.setPath('userData', process.env.ARKRIDE_DATA || adoptDataFolder(app.getPath('appData')));
-/** The copies isolated sessions work in. */
-const workspaces = new Workspaces(join(app.getPath('userData'), 'workspaces'));
+// The same bundle runs under Node in the container, where Electron is not installed.
+const web = !process.versions.electron;
+function desktop(): typeof ElectronRuntime {
+  if (web) throw new Error('This action requires Arkride desktop.');
+  return require('electron');
+}
+const tray: typeof TrayRuntime | undefined = web ? undefined : require('./background.ts');
+const data = process.env.ARKRIDE_DATA || (web ? '/config/arkride' : adoptDataFolder(desktop().app.getPath('appData')));
+if (!web) desktop().app.setPath('userData', data);
+const workspaces = new Workspaces(join(data, 'workspaces'));
 
 const MAC = process.platform === 'darwin';
 const WINDOWS = process.platform === 'win32';
@@ -69,9 +79,9 @@ const QUOTA_STALE_MS = 10_000;
 const QUOTA_AFTER_WORK_MS = 3000;
 const UPDATE_EVERY_MS = 30_000;
 /** Read once: a rebuild replaces the file under the running app. */
-const BUILD = readStamp(join(__dirname, '../build.json'));
-const MODE = updateMode(app.isPackaged, process.execPath, process.env);
-let window: BrowserWindow | null = null;
+const BUILD = web ? null : readStamp(join(__dirname, '../build.json'));
+const MODE = updateMode(web || desktop().app.isPackaged, process.execPath, process.env);
+let window: ElectronRuntime.BrowserWindow | null = null;
 let background: Background | null = null;
 /** A quit is under way: closing the window no longer hides it. */
 let quitting = false;
@@ -164,7 +174,7 @@ async function confirmQuit() {
     });
     if (choice === 1) return;
   }
-  app.quit();
+  desktop().app.quit();
 }
 
 function publishUpdate() {
@@ -226,13 +236,18 @@ function snapshot(): AppSnapshot {
   };
 }
 
+function ask(request: DialogRequest) {
+  if (!web) return showDialog(window, request);
+  return queueDialog(request, dialog => push({ type: 'dialog', dialog }));
+}
+
 const saver = createSaver(
   () => store.save(),
   error => {
     appendLog(store.folder, forLog(`Could not save: ${error.message}`));
     // It can fail while the window is away. Not one to bring back once a quit is under way.
-    if (!quitting) reveal();
-    void showDialog(window, {
+    if (!web && !quitting) reveal();
+    void ask({
       id: randomUUID(),
       kind: 'error',
       buttons: ['OK'],
@@ -281,7 +296,7 @@ const host: SessionHost = {
       }, QUOTA_AFTER_WORK_MS);
     }
   },
-  browserTool: (args, signal) => browser.tool(args, signal),
+  browserTool: web ? undefined : (args, signal) => browser.tool(args, signal),
   changed,
   mcpChanged,
   mergeTool: (live, args) => mergeTool(live, args),
@@ -300,10 +315,10 @@ const host: SessionHost = {
     push({ type: 'commands', projectId: project.id, commands });
   },
   attention(session, text) {
-    if (window?.isFocused()) return;
+    if (web || window?.isFocused()) return;
     // Out of sight, the last session to finish is announced once, as all work being finished.
     if (background?.hidden && session.status !== 'failed' && !work().length) return;
-    notify(session.record.title || 'Arkride', text, () => {
+    tray?.notify(session.record.title || 'Arkride', text, () => {
       reveal();
       push({ type: 'focus', sessionId: session.record.id });
     });
@@ -828,6 +843,7 @@ const handlers = {
   updateState,
   /** Quits into the newer build, building it first if the code changed; rejects, with the app still running, when that cannot be done. */
   async applyUpdate() {
+    const { app } = desktop();
     if (updating) return;
     updating = true;
     // What the user agreed to stop.
@@ -885,7 +901,8 @@ const handlers = {
     return readImage(path, record.workspace?.cwd ?? project, roots);
   },
   async openLocalPath(sessionId: string, href: string): Promise<void> {
-    await openLocalPath(href, sessionProject(sessionId), tmpdir(), shell);
+    if (web) throw new Error(`Open this path on the server: ${href}`);
+    await openLocalPath(href, sessionProject(sessionId), tmpdir(), desktop().shell);
   },
   models(refresh: boolean) {
     if (refresh) models = null;
@@ -907,10 +924,22 @@ const handlers = {
     }
     return list;
   },
-  async addProject() {
-    reveal();
-    const picked = await dialog.showOpenDialog(window!, { title: 'Add a project folder', properties: ['openDirectory'] });
-    const path = picked.filePaths[0];
+  async projectFolders() {
+    if (!web) throw new Error('Use the desktop folder picker.');
+    const entries = await readdir(process.env.ARKRIDE_PROJECTS || '/projects', { withFileTypes: true });
+    return entries
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name)
+      .sort();
+  },
+  async addProject(folder?: string) {
+    let path;
+    if (web) path = await projectFolder(process.env.ARKRIDE_PROJECTS || '/projects', folder);
+    else {
+      reveal();
+      const picked = await desktop().dialog.showOpenDialog(window!, { title: 'Add a project folder', properties: ['openDirectory'] });
+      path = picked.filePaths[0];
+    }
     if (!path) return null;
     const known = store.data.projects.find(project => project.path === path);
     if (known) return known.id;
@@ -919,7 +948,7 @@ const handlers = {
       // The same name elsewhere may be another project altogether.
       const count = found.entry.sessions.length;
       const choice = found.moved
-        ? await showDialog(window, {
+        ? await ask({
             id: randomUUID(),
             message: `Restore the archived project “${found.entry.project.name}”?`,
             detail: `It was at ${found.entry.project.path}. Its ${count} ${count === 1 ? 'session' : 'sessions'} would now work in ${path}.`,
@@ -962,7 +991,7 @@ const handlers = {
   },
   async openProject(id: string) {
     const project = store.data.projects.find(entry => entry.id === id);
-    if (project) await shell.openPath(project.path);
+    if (project) await desktop().shell.openPath(project.path);
   },
   async createSession(projectId: string, assignment: Assignment, prompt: string, images: ImageAttachment[]) {
     const choice = dropWebuiModels({ ...assignment });
@@ -1084,6 +1113,7 @@ const handlers = {
   /** Interactive omp in a terminal window. Only the listed commands: the page cannot have anything else run. */
   openOmp(projectId: string, command: TerminalCommand) {
     if (!TERMINAL_COMMANDS.includes(command)) throw new Error(`omp has no command /${command} for a terminal`);
+    if (web) throw new Error(`Run omp in the container terminal and enter /${command} there.`);
     const { script, closeOnExit } = ompCommand(host.omp, command, projectOf(projectId).path, store.folder);
     openTerminal(
       script,
@@ -1097,7 +1127,10 @@ const handlers = {
       closeOnExit,
     );
   },
-  quit: () => void confirmQuit(),
+  quit() {
+    if (web) throw new Error('Close this tab to leave Arkride running.');
+    void confirmQuit();
+  },
   openSession: (id: string) => session(id).snapshot(),
   chooseItem(id: string, target: string | { source: string; text: string }, action: 'todo' | 'now' | 'draft') {
     const item = chooseWork(recordOf(unmerging(id)), target, action);
@@ -1223,6 +1256,7 @@ const handlers = {
   setup: (refresh: boolean) => setupState(host.omp, async () => (await handlers.models(refresh)).models),
   // The two terminal commands are fixed here: the page cannot have anything else run.
   installOmp() {
+    if (web) throw new Error('omp is installed by the container image.');
     // A saved path that leads nowhere would hide what is about to be installed.
     if (store.data.settings.ompPath && !existsSync(store.data.settings.ompPath)) {
       store.data.settings.ompPath = '';
@@ -1231,9 +1265,11 @@ const handlers = {
     openTerminal(installCommand(WINDOWS), () => push({ type: 'recheck' }));
   },
   signIn() {
+    if (web) throw new Error('Run omp login in the container terminal.');
     openTerminal(loginCommand(host.omp), () => push({ type: 'recheck' }));
   },
   async pickOmp() {
+    const { dialog } = desktop();
     reveal();
     const picked = await dialog.showOpenDialog(
       window!,
@@ -1246,13 +1282,16 @@ const handlers = {
     resolveDialog(id, choice);
   },
   openLink(url: string) {
-    if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+    if (/^https?:\/\//i.test(url)) void desktop().shell.openExternal(url);
   },
 };
 
 export type Handlers = typeof handlers;
 
-const browser = new BrowserBridge((method, args) => dispatch(handlers, method, args), refreshStaleQuota);
+const browser = new BrowserBridge((method, args) => {
+  if (web && method === 'snapshot') for (const dialog of pendingDialogs()) push({ type: 'dialog', dialog });
+  return dispatch(handlers, method, args);
+}, refreshStaleQuota);
 
 const orbitHost: OrbitHost = {
   sessions: () =>
@@ -1289,7 +1328,7 @@ const orbitHost: OrbitHost = {
 
 /** Follows the setting. */
 function applyOrbit() {
-  if (!store.data.settings.orbit) return orbit?.stop();
+  if (web || !store.data.settings.orbit) return orbit?.stop();
   orbit ??= new OrbitBridge(store.folder, orbitHost);
   orbit.start().catch((error: Error) => appendLog(store.folder, `Orbit cannot connect: ${error.message}`));
 }
@@ -1298,54 +1337,59 @@ function trustDesktop(event: Electron.IpcMainInvokeEvent) {
   if (event.sender !== window?.webContents || event.senderFrame?.url.split(/[?#]/)[0] !== pathToFileURL(PAGE).href) throw new Error('Unknown sender');
 }
 
-ipcMain.handle('call', (event, method: string, args: unknown[]) => {
-  trustDesktop(event);
-  return dispatch(handlers, method, args);
-});
+function registerDesktop() {
+  const { ipcMain, screen, desktopCapturer } = desktop();
+  ipcMain.handle('call', (event, method: string, args: unknown[]) => {
+    trustDesktop(event);
+    return dispatch(handlers, method, args);
+  });
 
-ipcMain.handle('browserAccess', (event, action: string) => {
-  trustDesktop(event);
-  if (action === 'pair' && !quitting) return browser.pair();
-  if (action === 'stop') browser.stop();
-  else if (action !== 'status') throw new Error('Browser access unavailable');
-  return browser.status();
-});
+  ipcMain.handle('browserAccess', (event, action: string) => {
+    trustDesktop(event);
+    if (action === 'pair' && !quitting) return browser.pair();
+    if (action === 'stop') browser.stop();
+    else if (action !== 'status') throw new Error('Browser access unavailable');
+    return browser.status();
+  });
 
-// Not one of the handlers, so the paired browser cannot call it.
-ipcMain.handle('screenshot', async event => {
-  trustDesktop(event);
-  const shot = window!;
-  // Hidden while full screen, a macOS window leaves a black screen behind.
-  if (!(MAC && shot.isFullScreen())) shot.hide();
-  try {
-    // Long enough for the window to leave the screen.
-    await delay(250);
-    const display = screen.getDisplayMatching(shot.getBounds());
-    const { width, height } = display.size;
-    const sources = await desktopCapturer
-      .getSources({ types: ['screen'], thumbnailSize: { width: Math.round(width * display.scaleFactor), height: Math.round(height * display.scaleFactor) } })
-      // macOS refuses outright without the permission to record the screen.
-      .catch(() => []);
-    const picture = (sources.find(source => source.display_id === String(display.id)) ?? sources[0])?.thumbnail;
-    if (!picture || picture.isEmpty()) {
-      throw new Error(`The screen could not be captured.${MAC ? ' Allow Arkride under System Settings → Privacy & Security → Screen Recording, then restart it.' : ''}`);
+  // Not one of the handlers, so the paired browser cannot call it.
+  ipcMain.handle('screenshot', async event => {
+    trustDesktop(event);
+    const shot = window!;
+    // Hidden while full screen, a macOS window leaves a black screen behind.
+    if (!(MAC && shot.isFullScreen())) shot.hide();
+    try {
+      // Long enough for the window to leave the screen.
+      await delay(250);
+      const display = screen.getDisplayMatching(shot.getBounds());
+      const { width, height } = display.size;
+      const sources = await desktopCapturer
+        .getSources({ types: ['screen'], thumbnailSize: { width: Math.round(width * display.scaleFactor), height: Math.round(height * display.scaleFactor) } })
+        // macOS refuses outright without the permission to record the screen.
+        .catch(() => []);
+      const picture = (sources.find(source => source.display_id === String(display.id)) ?? sources[0])?.thumbnail;
+      if (!picture || picture.isEmpty()) {
+        throw new Error(`The screen could not be captured.${MAC ? ' Allow Arkride under System Settings → Privacy & Security → Screen Recording, then restart it.' : ''}`);
+      }
+      let bytes = picture.toPNG();
+      let mimeType = 'image/png';
+      if (bytes.length > 20 * 1024 * 1024) {
+        bytes = picture.toJPEG(90);
+        mimeType = 'image/jpeg';
+      }
+      return { mimeType, data: bytes.toString('base64') };
+    } finally {
+      if (!shot.isDestroyed()) {
+        shot.show();
+        shot.focus();
+      }
     }
-    let bytes = picture.toPNG();
-    let mimeType = 'image/png';
-    if (bytes.length > 20 * 1024 * 1024) {
-      bytes = picture.toJPEG(90);
-      mimeType = 'image/jpeg';
-    }
-    return { mimeType, data: bytes.toString('base64') };
-  } finally {
-    if (!shot.isDestroyed()) {
-      shot.show();
-      shot.focus();
-    }
-  }
-});
+  });
+}
 
 function createWindow() {
+  const { BrowserWindow, app } = desktop();
+  const { Background, notify } = tray!;
   window = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -1365,8 +1409,6 @@ function createWindow() {
   // macOS has one menu for the whole app, set at start.
   if (!MAC) window.setMenu(null);
   window.on('closed', () => (window = null));
-  // The virtual desktop has no taskbar to restore a minimized window.
-  if (process.platform === 'linux') window.on('minimize', () => window?.restore());
   window.once('ready-to-show', () => window?.show());
   window.on('focus', refreshStaleQuota);
   window.on('show', refreshStaleQuota);
@@ -1383,8 +1425,6 @@ function createWindow() {
     // An update asked first, in the window.
     if (quitting || (updating && !building) || !work().length) return;
     event.preventDefault();
-    // The container desktop has no tray to bring a hidden window back.
-    if (process.platform === 'linux') return void confirmQuit();
     // Hidden while full screen, a macOS window leaves a black screen behind.
     if (MAC && window!.isFullScreen()) {
       window!.once('leave-full-screen', () => background!.hide());
@@ -1402,113 +1442,142 @@ function createWindow() {
   void window.loadFile(PAGE);
 }
 
-if (!app.requestSingleInstanceLock()) app.quit();
-else {
-  // Before anything starts omp, git or a terminal.
-  if (MAC) adoptLoginPath();
-  app.setAppUserModelId('dev.zerom.arkride');
-  app.on('second-instance', reveal);
-  // The interface is black in every Windows theme; native dialogs and menus follow it.
-  nativeTheme.themeSource = 'dark';
-  void app.whenReady().then(() => {
-    try {
-      store = new Store(app.getPath('userData'));
-      allowNotifications(() => store.data.settings.desktopNotifications);
-    } catch (error) {
-      // Not damage, which `Store` deals with: the file could not be read or moved. Nothing is written over it.
-      dialog.showErrorBox('Arkride cannot read its saved data', (error as Error).message);
-      app.quit();
-      return;
-    }
-    const { browserHandover } = store.data;
-    if (browserHandover) {
-      delete store.data.browserHandover;
-      saver.save();
-      browser.restore(browserHandover).catch(error => appendLog(store.folder, `The browser panels could not be reconnected after the update: ${(error as Error).message}`));
-    }
-    applyOrbit();
-    // What a deletion that failed, or a crash during one, left on disk. Queued ahead of any new copy.
-    for (const { id, projectId, isolated, workspace } of store.data.sessions) {
-      const project = isolated && !workspace && existsSync(workspaces.folderOf(id)) && store.data.projects.find(entry => entry.id === projectId);
-      if (project) void removeWorkspace(project, id);
-    }
-    // One at a time: each runs git over a whole copy.
-    void (async () => {
-      for (const { id, workspace } of store.data.sessions) if (workspace) await readChanges(id);
-    })();
-    if (MAC) {
-      // Without an Edit menu macOS has no copy or paste shortcuts.
-      Menu.setApplicationMenu(
-        Menu.buildFromTemplate([
-          {
-            label: app.name,
-            submenu: [
-              { role: 'about' },
-              { type: 'separator' },
-              { role: 'hide' },
-              { role: 'hideOthers' },
-              { role: 'unhide' },
-              { type: 'separator' },
-              { label: `Quit ${app.name}`, accelerator: 'Command+Q', click: () => void confirmQuit() },
-            ],
-          },
-          { role: 'fileMenu' },
-          { role: 'editMenu' },
-          { role: 'windowMenu' },
-        ]),
-      );
-      if (!app.isPackaged) app.dock?.setIcon(join(__dirname, '../../build/icon.png'));
-      app.on('activate', reveal);
-    }
-    createWindow();
-    // Not waited for: the system may ask the user to unlock its keychain first.
-    void store.readWebuiKey().then(() => {
-      if (!store.data.webuiKey) return;
-      // A session started meanwhile has no assistant yet.
-      if (webui()) for (const entry of sessions.values()) entry.reload();
-      changed();
-    });
-    const { damaged } = store;
-    if (damaged) {
-      window!.once('ready-to-show', () => {
-        void showDialog(window, {
-          id: randomUUID(),
-          kind: 'warning',
-          buttons: ['OK'],
-          message: 'Arkride could not read its saved data, so it starts empty',
-          detail: `The damaged file was kept as:\n${damaged}`,
-        });
-      });
-    }
-    void refreshQuota();
-    quotaTimer = setInterval(() => {
-      if (browser.connected || (window && !window.isDestroyed() && window.isVisible() && !window.isMinimized())) void refreshQuota();
-    }, QUOTA_EVERY_MS);
-    updateTimer = setInterval(checkForUpdate, UPDATE_EVERY_MS);
-    void checkForUpdate();
-  });
-  app.on('will-quit', () => {
-    saver.flush();
-    clearInterval(updateTimer);
-    clearInterval(quotaTimer);
-    clearTimeout(quotaSoon);
-  });
+function restoreWorkspaces() {
+  for (const { id, projectId, isolated, workspace } of store.data.sessions) {
+    const project = isolated && !workspace && existsSync(workspaces.folderOf(id)) && store.data.projects.find(entry => entry.id === projectId);
+    if (project) void removeWorkspace(project, id);
+  }
+  // One at a time: each runs git over a whole copy.
+  void (async () => {
+    for (const { id, workspace } of store.data.sessions) if (workspace) await readChanges(id);
+  })();
+  void refreshQuota();
+  quotaTimer = setInterval(() => {
+    if (browser.connected || (window && !window.isDestroyed() && window.isVisible() && !window.isMinimized())) void refreshQuota();
+  }, QUOTA_EVERY_MS);
+}
 
-  let stopped = false;
-  // A macOS app stays in the Dock until it is quit.
-  app.on('window-all-closed', () => {
-    if (!MAC) app.quit();
-  });
-  app.on('before-quit', event => {
+function flush() {
+  saver.flush();
+  clearInterval(updateTimer);
+  clearInterval(quotaTimer);
+  clearTimeout(quotaSoon);
+}
+
+async function serve() {
+  store = new Store(data, webCipher(data));
+  await store.readWebuiKey();
+  if (store.damaged) void ask({ id: randomUUID(), kind: 'warning', buttons: ['OK'], message: 'Arkride could not read its saved data', detail: `The damaged file was kept as:\n${store.damaged}` });
+  restoreWorkspaces();
+  const server = startWeb(data, join(__dirname, '../renderer'), browser);
+  const stop = async () => {
+    if (quitting) return;
     quitting = true;
+    server.close();
     browser.stop();
-    orbit?.stop();
-    background?.dispose(); // Stopping below is not work finishing.
-    if (stopped || sessions.size === 0) return;
-    event.preventDefault();
-    void Promise.all([...sessions.values()].map(entry => entry.stop())).finally(() => {
-      stopped = true;
-      app.quit();
+    await Promise.allSettled([...sessions.values()].map(entry => entry.stop()));
+    flush();
+    process.exit(0);
+  };
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+}
+
+if (web) void serve();
+else {
+  const { app, nativeTheme, dialog, Menu, safeStorage } = desktop();
+  registerDesktop();
+  if (!app.requestSingleInstanceLock()) app.quit();
+  else {
+    // Before anything starts omp, git or a terminal.
+    if (MAC) adoptLoginPath();
+    app.setAppUserModelId('dev.zerom.arkride');
+    app.on('second-instance', reveal);
+    // The interface is black in every Windows theme; native dialogs and menus follow it.
+    nativeTheme.themeSource = 'dark';
+    void app.whenReady().then(() => {
+      try {
+        store = new Store(data, safeStorage);
+        tray!.allowNotifications(() => store.data.settings.desktopNotifications);
+      } catch (error) {
+        // Not damage, which `Store` deals with: the file could not be read or moved. Nothing is written over it.
+        dialog.showErrorBox('Arkride cannot read its saved data', (error as Error).message);
+        app.quit();
+        return;
+      }
+      const { browserHandover } = store.data;
+      if (browserHandover) {
+        delete store.data.browserHandover;
+        saver.save();
+        browser.restore(browserHandover).catch(error => appendLog(store.folder, `The browser panels could not be reconnected after the update: ${(error as Error).message}`));
+      }
+      applyOrbit();
+      restoreWorkspaces();
+      if (MAC) {
+        // Without an Edit menu macOS has no copy or paste shortcuts.
+        Menu.setApplicationMenu(
+          Menu.buildFromTemplate([
+            {
+              label: app.name,
+              submenu: [
+                { role: 'about' },
+                { type: 'separator' },
+                { role: 'hide' },
+                { role: 'hideOthers' },
+                { role: 'unhide' },
+                { type: 'separator' },
+                { label: `Quit ${app.name}`, accelerator: 'Command+Q', click: () => void confirmQuit() },
+              ],
+            },
+            { role: 'fileMenu' },
+            { role: 'editMenu' },
+            { role: 'windowMenu' },
+          ]),
+        );
+        if (!app.isPackaged) app.dock?.setIcon(join(__dirname, '../../build/icon.png'));
+        app.on('activate', reveal);
+      }
+      createWindow();
+      // Not waited for: the system may ask the user to unlock its keychain first.
+      void store.readWebuiKey().then(() => {
+        if (!store.data.webuiKey) return;
+        // A session started meanwhile has no assistant yet.
+        if (webui()) for (const entry of sessions.values()) entry.reload();
+        changed();
+      });
+      const { damaged } = store;
+      if (damaged) {
+        window!.once('ready-to-show', () => {
+          void showDialog(window, {
+            id: randomUUID(),
+            kind: 'warning',
+            buttons: ['OK'],
+            message: 'Arkride could not read its saved data, so it starts empty',
+            detail: `The damaged file was kept as:\n${damaged}`,
+          });
+        });
+      }
+      updateTimer = setInterval(checkForUpdate, UPDATE_EVERY_MS);
+      void checkForUpdate();
     });
-  });
+    app.on('will-quit', flush);
+
+    let stopped = false;
+    // A macOS app stays in the Dock until it is quit.
+    app.on('window-all-closed', () => {
+      if (!MAC) app.quit();
+    });
+    app.on('before-quit', event => {
+      quitting = true;
+      browser.stop();
+      orbit?.stop();
+      background?.dispose(); // Stopping below is not work finishing.
+      if (stopped || sessions.size === 0) return;
+      event.preventDefault();
+      void Promise.all([...sessions.values()].map(entry => entry.stop())).finally(() => {
+        stopped = true;
+        app.quit();
+      });
+    });
+  }
 }

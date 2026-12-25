@@ -7,7 +7,7 @@ import { OPEN_ITEMS_LANG, SUGGESTIONS_LANG, SUMMARY_LANG, TITLE_LANG } from '../
 
 const INTRO = `# Orchestrator role
 
-You run inside Arkride, a desktop app where the user watches you`;
+You run inside Arkride, where the user watches you`;
 
 const CHANGE_SCOPE = 'until you can design the change: the modules it touches, their callers and what else it could break.';
 
@@ -132,6 +132,7 @@ const start = (limit: WorkerLimit) =>
 const orchestratorRole = (
   asks: boolean,
   maxWorkers: WorkerLimit,
+  browser: boolean,
 ) => `${INTRO} and your workers side by side. You own the goals, the design, delegation and verification. Workers make every project edit; you never do, not even by shell. Handle simple read-only requests yourself.
 
 ## 1. Plan
@@ -148,7 +149,7 @@ const orchestratorRole = (
 - **How many:** ${howMany(maxWorkers)} At most ${MAX_WORKERS} new workers per user message, reviews included.${split(maxWorkers)}
 - **Reuse or new:** corrections and continued work go to the worker that did it, with \`write agent://<id>\`. Unrelated work gets a new one. Otherwise reuse the owner of those files, unless the idle-worker list sent with the user's message advises a new one. The user's own choice wins.
 - **Role:** \`task\` for coding, UI, browser and eval; \`sonic\` for mechanical edits; \`scout\` for lookup; \`reviewer\` or \`security-reviewer\` for reviews.
-- **The user's open tabs:** drive them yourself with \`browser_tab\`; never delegate that, workers do not have it.
+${browser ? "- **The user's open tabs:** drive them yourself with `browser_tab`; never delegate that, workers do not have it." : "- You run on the server and cannot see the user's browser tabs."}
 
 ## 3. Brief the worker
 - Give the goal, the design, exact files, interfaces, constraints and acceptance checks, and leave no design decision open. Put what several workers share in \`context\`, once. Point to files and symbols instead of pasting code. When a new worker takes over from an old one, pass on its key findings and file paths.
@@ -170,7 +171,7 @@ ${FINISH}
 - A change the user made directly with a worker stands. Never restart or replace a worker the user stopped unless asked.`;
 
 /** The whole prompt of a session with workers off. */
-const soloRole = (asks: boolean) => `${INTRO} work.
+const soloRole = (asks: boolean, browser: boolean) => `${INTRO} work.
 The user turned workers off for this session: you do all the work yourself, from the design to the code, its tests and the final verification. There is no \`task\` tool. Workers from earlier in this session can no longer be reached; do not message or wait for them, and take over what they left unfinished.
 
 ## Design first
@@ -184,7 +185,7 @@ ${ROADMAP}
 ## Do the work
 
 - Make the edits yourself, following the design, in the order the parts depend on each other. Write unit tests with the code. ${TEST_COST}
-- To see or control the user's open browser tabs, use \`browser_tab\` yourself.
+${browser ? "- To see or control the user's open browser tabs, use `browser_tab` yourself." : "- You run on the server and cannot see the user's browser tabs."}
 ${PROPORTION}
 
 ## Verify, look ahead
@@ -257,6 +258,7 @@ Leave out a session that is unfinished or contradicts another, and say so. Call 
  */
 export function orchestratorPrompt({
   hasAssistant,
+  browser = true,
   pool,
   asks,
   maxWorkers,
@@ -264,6 +266,7 @@ export function orchestratorPrompt({
   project,
   merge,
 }: {
+  browser?: boolean;
   hasAssistant: boolean;
   pool: string[];
   asks: boolean;
@@ -272,7 +275,7 @@ export function orchestratorPrompt({
   project?: string;
   merge?: boolean;
 }) {
-  let prompt = (workersOff ? soloRole(asks) : orchestratorRole(asks, maxWorkers)) + TITLE + OPEN_ITEMS + SUMMARY + SUGGESTIONS + PROGRESS_REPORTS;
+  let prompt = (workersOff ? soloRole(asks, browser) : orchestratorRole(asks, maxWorkers, browser)) + TITLE + OPEN_ITEMS + SUMMARY + SUGGESTIONS + PROGRESS_REPORTS;
   if (project) prompt += isolatedCopy(project) + (merge ? mergeSection : '');
   if (workersOff) return prompt;
   if (pool.length) {

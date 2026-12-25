@@ -95,9 +95,9 @@ Arkride must be running. Turning the setting off or quitting disconnects the pho
 
 ## Privacy and security
 
-For [Docker on Unraid](../README.md#docker-on-unraid), the container also serves a password-protected desktop over HTTPS. The desktop sandbox and keyring protections below do not apply there. Agents run on the NAS inside the container, not on the computer viewing it.
+[Docker on Unraid](../README.md#docker-on-unraid) serves the browser interface directly over HTTPS. The workspace requires an owner login and uses a secure WebSocket. Sessions and provider accounts are shared. Agents run on the NAS, not on the computer viewing it. Keep appdata private: the server stores its encryption key there, not in a desktop keyring.
 
-What the Arkride code does:
+What Arkride desktop does:
 
 - **Local listeners.** There are two, each on `127.0.0.1` on a random port. The browser bridge starts when you pair, accepts only the extension's origin, and requires a random token. The Orbit bridge runs while **Let Orbit use these sessions** is on, refuses web pages, and requires a random token that changes at every start. Arkride keeps it in `orbit.json` in its data folder, so any program running as you can read it and control your sessions. Orbit itself decides what reaches your phone.
 - **Network.** Arkride's own request code contacts one kind of remote server: the Open WebUI address you configure, if you do. Redirects are refused. Links you click open in your default browser. The app window's content security policy blocks network requests from the page.
