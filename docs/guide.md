@@ -4,11 +4,11 @@
 
 - **Any provider, chosen per role.** Pick a model and thinking level for the orchestrator and a set of models for the workers, across any providers omp is signed in to. You can also move a single worker to another model, including a stopped one. Each provider’s newest models appear first. Dates come from the [Models.dev](https://models.dev/) snapshot bundled with Arkride, not a live lookup. Prices are omp’s base input and output rates in USD per million tokens. Hover over a price for the per-token rates.
 - **Running out of usage is handled.** Set a preferred account per provider, switch accounts off, and name fallback models. When the orchestrator is refused for usage, no model has any left and the reset time is known, Arkride waits and resumes its work by itself.
-- **Delegation has a ceiling.** The orchestrator can start at most five new workers per message from you, reviewers included. You also choose how many may be at work at the same time: Auto (the orchestrator uses 1 to 3) or 1 to 5, and 1 by default. You can turn workers off for a session and have one agent do everything.
+- **Delegation has a ceiling.** The orchestrator can start at most five new workers per message from you, reviewers included. You also choose how many work at the same time: Auto (the orchestrator decides, 1 to 3) or 1 to 5, and 1 by default. A number is never exceeded, and from 2 up it is also what the orchestrator is told to aim for when the work splits into that many parts; small tasks still get one worker, and questions none. You can turn workers off for a session and have one agent do everything.
 - **Long tasks check in.** By default, each time a worker's task uses another 300,000 tokens, it is asked to finish the smallest version that passes its acceptance check or to report why it needs more. The message is visible in its pane, and it stops nothing. omp's own per-subagent request budget still applies underneath.
 - **The orchestrator is kept off direct edits by default.** Its direct edit tools (`edit`, `ast_edit`) and code evaluation (`eval`) are removed. File writing and the shell remain, so keeping project changes in workers beyond that relies on its instructions.
 
-The orchestrator states the goal, designs the change and briefs one worker by default, more when the parts are independent and your worker limit allows. When they report back, it is instructed to compare the diffs with the goal and run the static check and the relevant tests. These are instructions to a model, so treat its report as you would any agent's.
+The orchestrator states the goal and designs the change. Unless you chose one worker, it then lists how the work splits before it starts any, and starts them together or one by one as each brief is ready. When they report back, it is instructed to compare the diffs with the goal and run the static check and the relevant tests. These are instructions to a model, so treat its report as you would any agent's.
 
 It is also instructed to end its reply with up to three next steps. The latest ones appear on the project page and under the finished session; choosing one fills the message box and sends nothing.
 
@@ -85,11 +85,19 @@ When the desktop app updates itself, open panels load the new version from `dist
 
 Access lasts until you choose **Stop access** or Arkride closes. An update carries it over: Arkride saves the port and hashes of the panels' tokens, and the new version accepts them if it starts within ten minutes. Never share a code. The extension asks for the `debugger`, `tabs`, `scripting`, `storage` and `sidePanel` permissions and access to all URLs.
 
+## Orbit on your iPhone
+
+Orbit is a separate iPhone remote for omp with a host program on your Windows computer. Turn on **Let Orbit use these sessions** in **Settings → omp**, and the host lists your 50 most relevant Arkride sessions ahead of omp's own: those that need you, then those at work, then the latest. It is off by default.
+
+From the phone you can read the orchestrator's conversation, send or queue messages, stop its turn, answer its questions, switch its model and look at its to-dos and skills. A message starts a session that is not running. Workers' own transcripts, omp's goal mode, forms, secret inputs and Open WebUI tool approvals stay on the computer.
+
+Arkride must be running. Turning the setting off or quitting disconnects the phone at once.
+
 ## Privacy and security
 
 What the Arkride code does:
 
-- **Local listener.** The only server is the browser bridge. It starts when you pair, listens on `127.0.0.1` on a random port, accepts only the extension's origin, and requires a random token.
+- **Local listeners.** There are two, each on `127.0.0.1` on a random port. The browser bridge starts when you pair, accepts only the extension's origin, and requires a random token. The Orbit bridge runs while **Let Orbit use these sessions** is on, refuses web pages, and requires a random token that changes at every start. Arkride keeps it in `orbit.json` in its data folder, so any program running as you can read it and control your sessions. Orbit itself decides what reaches your phone.
 - **Network.** Arkride's own request code contacts one kind of remote server: the Open WebUI address you configure, if you do. Redirects are refused. Links you click open in your default browser. The app window's content security policy blocks network requests from the page.
 - **Credentials.** Model provider credentials stay with omp. Arkride asks omp which accounts exist in order to show and select them. An Open WebUI API key is encrypted with Electron's `safeStorage`.
 - **Isolation.** The window runs sandboxed with context isolation.

@@ -102,11 +102,12 @@ export function OpenItems({ info, draft, cancel }: { info: SessionInfo; draft?: 
   }, [expanded, collapsed, collapse]);
   const { pending = [], saved = [] } = Object.groupBy(openItems, item => (item.deferred ? 'saved' : 'pending'));
   const resume = (chosen: OpenItem[]) => {
-    const message = `Resume and verify the following open work. Report each item by its existing id:\n${chosen.map(item => `- ${item.id}: ${item.text}`).join('\n')}`;
+    const message = `Resume and verify the following open work. Report each item that stays unfinished by its existing id:\n${chosen.map(item => `- ${item.id}: ${item.text}`).join('\n')}`;
     flushSync(() => editDraft(id, ({ text }) => ({ text: text.trim() ? `${text}\n${message}` : message, walk: null })));
     const box = document.querySelector<HTMLTextAreaElement>('.orchestrator .composer textarea')!;
     box.focus();
     box.setSelectionRange(box.value.length, box.value.length);
+    for (const item of chosen) void call('chooseItem', id, item.version, 'draft');
   };
   const close = (item: OpenItem, resolved: boolean) => {
     void call('closeItem', id, item.version, resolved).then(() => notify(resolved ? 'Marked resolved' : 'Dismissed without marking done'));

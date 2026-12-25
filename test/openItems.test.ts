@@ -49,7 +49,7 @@ test('a manual draft is never silently clipped or submitted empty', () => {
   assert.equal(chooseWork(work, { source, text }, 'todo').text, text);
 });
 
-test('saved to-dos survive restart without warning, but doing one now requires review until resolution', () => {
+test('saved to-dos survive restart without warning, and leave the list once taken up', () => {
   const work: Work = { id: 'one' };
   const task = { source: 'text:reply', text: '  Check the\n  CSV export ' };
   const saved = chooseWork(work, task, 'todo');
@@ -58,12 +58,20 @@ test('saved to-dos survive restart without warning, but doing one now requires r
   assert.throws(() => chooseWork(work, task, 'now'), /already on the list/);
   const restart: Work = JSON.parse(JSON.stringify(work));
   requireReview([restart], []);
-  const active = chooseWork(restart, saved.version, 'now');
-  assert.equal(active.id, saved.id);
-  assert.throws(() => chooseWork(restart, saved.version, 'todo'), /changed/);
-  assert.throws(() => requireReview([restart], [`one/${saved.version}`]), /needs review/);
-  finishWork(restart, [], `\`\`\`arkride-open-items\nresolved ${active.id}\n\`\`\``);
-  assert.equal(restart.openItems, undefined);
+  for (const action of ['now', 'draft'] as const) {
+    const taken: Work = JSON.parse(JSON.stringify(restart));
+    assert.equal(chooseWork(taken, saved.version, action).id, saved.id);
+    assert.equal(taken.openItems, undefined);
+    assert.throws(() => chooseWork(taken, saved.version, 'todo'), /changed/);
+    finishWork(taken, [], `\`\`\`arkride-open-items\nunfinished ${saved.id} Check the CSV export\n\`\`\``);
+    assert.throws(() => requireReview([taken], []), /needs review/);
+  }
+  // A new draft done at once is never listed.
+  chooseWork(restart, { ...task, text: 'Check mobile' }, 'now');
+  assert.deepEqual(
+    restart.openItems?.map(item => item.id),
+    [saved.id],
+  );
 });
 
 test('only the chosen draft is deferred, and a changed blocker needs a fresh decision', () => {
@@ -75,8 +83,8 @@ test('only the chosen draft is deferred, and a changed blocker needs a fresh dec
   pinWork(work, task);
   requireReview([work], []);
   assert.throws(() => requireReview([work, fork], []), /needs review/);
-  const other = chooseWork(work, { source: 'text:reply', text: 'Check mobile' }, 'now');
-  const reviewed = [`one/${other.version}`];
+  pinWork(work, { ...task, id: 'mobile', text: 'Check mobile' });
+  const reviewed = [`one/${work.openItems!.at(-1)!.version}`];
   assert.throws(() => requireReview([work], []), /needs review/);
   requireReview([work], reviewed);
   pinWork(work, { ...task, text: 'Database permissions missing' });

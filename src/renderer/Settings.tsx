@@ -484,6 +484,11 @@ export function Settings() {
               Show desktop notifications
             </label>
             <p className="faint">Tells you when a session needs you or work finishes while you are elsewhere.</p>
+            <label className="check">
+              <input type="checkbox" checked={settings.orbit === true} onChange={event => setSettings({ ...settings, orbit: event.target.checked })} />
+              Let Orbit use these sessions
+            </label>
+            <p className="faint">Orbit on this computer lists them on your paired iPhone, where you can read them, send messages, answer questions and switch models.</p>
           </div>
 
           <div {...panel('accounts', tab)}>
