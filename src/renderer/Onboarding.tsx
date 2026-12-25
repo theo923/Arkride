@@ -1,12 +1,12 @@
 import { type ReactNode, useEffect, useState } from 'react';
 import logo from '../../build/icon.png?inline';
 import { installCommand, type SetupState } from '../shared/types.ts';
-import { MAC } from './platform.ts';
+import { WINDOWS } from './platform.ts';
 import { call, checkSetup, enterApp, useStore } from './store.ts';
 import { WorkerLimit } from './WorkerLimit.tsx';
 import { WorkplaceChoice } from './WorkplaceChoice.tsx';
 
-const INSTALL = installCommand(MAC);
+const INSTALL = installCommand(WINDOWS);
 
 function Step({ number, title, state, children }: { number: number; title: string; state: 'done' | 'current' | 'pending'; children: ReactNode }) {
   return (
@@ -50,7 +50,7 @@ export function Onboarding({ setup }: { setup: Exclude<SetupState, 'ready'> | 'w
           </div>
           <ol>
             <Step number={1} title="Install omp" state={install ? 'current' : 'done'}>
-              <p>Run this in {MAC ? 'Terminal' : 'PowerShell'}, or let Arkride open a window that runs it.</p>
+              <p>Run this in {WINDOWS ? 'PowerShell' : 'Terminal'}, or let Arkride open a window that runs it.</p>
               <div className="row command">
                 <code>{INSTALL}</code>
                 <button onClick={() => void navigator.clipboard.writeText(INSTALL).then(() => setCopied(true))}>{copied ? 'Copied' : 'Copy'}</button>
@@ -59,7 +59,7 @@ export function Onboarding({ setup }: { setup: Exclude<SetupState, 'ready'> | 'w
                 <button className="primary" onClick={() => void call('installOmp')}>
                   Install omp
                 </button>
-                <button onClick={() => void call('pickOmp').then(() => checkSetup(true))}>I already have {MAC ? 'omp' : 'omp.exe'}</button>
+                <button onClick={() => void call('pickOmp').then(() => checkSetup(true))}>I already have {WINDOWS ? 'omp.exe' : 'omp'}</button>
               </div>
               {ompPath && <p className="faint">Settings point to {ompPath}, where there is no omp.</p>}
             </Step>

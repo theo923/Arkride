@@ -1,0 +1,18 @@
+services:
+  arkride:
+    build: .
+    hostname: arkride
+    restart: unless-stopped
+    shm_size: 512m
+    environment:
+      USER_ID: ${ARKRIDE_UID:-99}
+      GROUP_ID: ${ARKRIDE_GID:-100}
+    ports:
+      - '${ARKRIDE_IP:?Set ARKRIDE_IP to the private IP of your Unraid server}:${ARKRIDE_PORT:-5843}:5800'
+    volumes:
+      - ${ARKRIDE_CONFIG:-/mnt/user/appdata/arkride}:/config
+      - type: bind
+        source: ${ARKRIDE_PROJECTS:-/mnt/user/projects}
+        target: /projects
+        bind:
+          create_host_path: false

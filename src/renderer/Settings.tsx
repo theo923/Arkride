@@ -8,7 +8,7 @@ import { BrowserAccess } from './BrowserAccess.tsx';
 import { Icon } from './Icon.tsx';
 import { McpSettings } from './McpSettings.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
-import { MAC } from './platform.ts';
+import { WINDOWS } from './platform.ts';
 import { errorText, loadModels, loadWebui, set, showWebui, useStore } from './store.ts';
 import { WorkplaceChoice } from './WorkplaceChoice.tsx';
 
@@ -441,7 +441,7 @@ export function Settings() {
             </label>
             <p className="faint">After an update, open side panels load the new version and reconnect by themselves. When off, they need a new code.</p>
             <label>
-              Path to {MAC ? 'omp' : 'omp.exe'}
+              Path to {WINDOWS ? 'omp.exe' : 'omp'}
               <input type="text" placeholder="Found automatically" value={settings.ompPath} onChange={event => setSettings({ ...settings, ompPath: event.target.value.trim() })} />
             </label>
             <p className="faint">The path applies when a session next starts.</p>

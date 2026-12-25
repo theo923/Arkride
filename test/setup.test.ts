@@ -96,8 +96,10 @@ test("a terminal command waits in omp's editor, with paths quoted for the shell"
   assert.equal(windows.script.includes('/settings'), false);
   assert.match(await readFile(join(folder, 'open-settings.ts'), 'utf8'), /setEditorText\("\/settings"\)/);
 
-  const login = ompCommand('/usr/bin/omp', 'login', "/it's here", folder, 'darwin');
-  assert.deepEqual(login, { script: "cd -- '/it'\\''s here' && '/usr/bin/omp' login", closeOnExit: false });
+  for (const platform of ['darwin', 'linux'] as const) {
+    const login = ompCommand('/usr/bin/omp', 'login', "/it's here", folder, platform);
+    assert.deepEqual(login, { script: "cd -- '/it'\\''s here' && '/usr/bin/omp' login", closeOnExit: false });
+  }
 });
 
 test('only an omp without models asks for a provider', async () => {

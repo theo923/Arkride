@@ -34,6 +34,8 @@ const shellQuote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
 const CLOSE_WINDOW = `tty=$(tty)
 perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /usr/bin/osascript -e 'delay 1' -e "tell application \\"Terminal\\" to close (every window whose tty of selected tab is \\"$tty\\")" </dev/null >/dev/null 2>&1 &`;
 
+const WAIT_FOR_RETURN = "printf '\\n'\nread -r -p 'Press Return or close this window to go back to Arkride. '";
+
 /** What the macOS Terminal window runs. It creates `marker` when it ends, by closing the window too. */
 export function terminalScript(command: string, marker: string, closeOnExit = false) {
   return `#!/bin/bash -l
@@ -41,7 +43,7 @@ marker=${shellQuote(marker)}
 trap ': > "$marker"' EXIT
 trap exit HUP
 ${command}
-${closeOnExit ? CLOSE_WINDOW : "printf '\\n'\nread -r -p 'Press Return or close this window to go back to Arkride. '"}
+${closeOnExit ? CLOSE_WINDOW : WAIT_FOR_RETURN}
 `;
 }
 
@@ -70,12 +72,16 @@ function openMacTerminal(command: string, closed: () => void, closeOnExit: boole
     });
 }
 
-/**
- * Runs a command in a terminal window of its own, PowerShell on Windows, which the user sees and closes, or which
- * goes with the command when `closeOnExit`; `closed` is called then.
- */
+/** Keep setup output visible until dismissed. Closing the terminal makes Arkride recheck omp. */
 export function openTerminal(command: string, closed: () => void, closeOnExit = false) {
   if (process.platform === 'darwin') return openMacTerminal(command, closed, closeOnExit);
+  if (process.platform === 'linux') {
+    const script = closeOnExit ? command : `${command}\n${WAIT_FOR_RETURN}`;
+    const child = spawn('xterm', ['-fa', 'DejaVu Sans Mono', '-fs', '12', '-bg', 'black', '-fg', 'white', '-e', '/bin/bash', '-c', script], { stdio: 'ignore' });
+    child.on('error', closed);
+    child.on('exit', closed);
+    return;
+  }
   // `start /wait` gives the window a console of its own and ends with it. The command holds no double quote.
   const child = spawn('cmd.exe', [`/d /c start "Arkride" /wait powershell.exe -NoProfile ${closeOnExit ? '' : '-NoExit '}-Command "${command}"`], {
     windowsVerbatimArguments: true,
