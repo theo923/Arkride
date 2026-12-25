@@ -499,7 +499,7 @@ export function Settings() {
                   <input type="checkbox" checked={settings.orbit === true} onChange={event => setSettings({ ...settings, orbit: event.target.checked })} />
                   Let Orbit use these sessions
                 </label>
-                <p className="faint">Orbit on this computer lists them on your paired iPhone, where you can read them, send messages, answer questions and switch models.</p>
+                <p className="faint">Orbit on this computer shows your projects and sessions on your paired iPhone, where you can start, steer and finalize work.</p>
               </>
             )}
           </div>

@@ -1320,6 +1320,8 @@ const orbitHost: OrbitHost = {
         };
       })
       .sort((a, b) => Number(b.needsInput) - Number(a.needsInput) || Number(b.busy) - Number(a.busy) || b.updatedAt - a.updatedAt),
+  workspace: snapshot,
+  call: async (method, args) => dispatch(handlers, method, args),
   snapshot: async id => handlers.openSession(id),
   prompt: async (id, text, queue) => handlers.prompt(id, text, [], queue),
   abort: async id => handlers.abort(id),
