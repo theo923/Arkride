@@ -93,7 +93,6 @@ For maintainers.
 
 1. Run `npm version <x> --no-git-tag-version` and merge the change to `main`.
 2. Tag that commit `v<version>`, matching `package.json`, and push the tag.
-3. The release workflow checks the tag, runs `npm run verify`, builds the Windows and macOS installers and creates a draft release with them, `SHA256SUMS` and generated notes.
-4. Test the installers, then publish the draft.
+3. The release workflow checks the tag, runs `npm run verify`, builds the Windows and macOS installers and publishes a release with them, `SHA256SUMS` and generated notes. Nothing tests the installers first, so try the change in your own build before you tag.
 
 The release notes are the changelog, so there is no CHANGELOG file.
