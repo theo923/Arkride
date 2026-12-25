@@ -102,7 +102,7 @@ export interface SessionHost {
   quota(): Promise<Quota>;
   push(id: string, state: SessionState, agents: Record<string, AgentPatch>): void;
   /** Acts on the tabs of the user's browser. */
-  browserTool(args: BrowserToolArgs, signal: AbortSignal): Promise<BrowserToolContent[]>;
+  browserTool?(args: BrowserToolArgs, signal: AbortSignal): Promise<BrowserToolContent[]>;
   /** The record or status changed: save it and refresh the session list. */
   changed(): void;
   /** The session's omp listed its slash commands. */
@@ -670,7 +670,19 @@ export class Session {
     const hasAssistant = this.#host.webui !== null && !this.#workersOff;
     const project = this.record.workspace && this.#projectPath;
     const { maxWorkers } = this.#host.settings;
-    writeFileSync(promptFile, orchestratorPrompt({ hasAssistant, pool: this.#pool, asks: approval !== 'yolo', maxWorkers, workersOff: this.#workersOff, project, merge: !!this.record.merge }));
+    writeFileSync(
+      promptFile,
+      orchestratorPrompt({
+        hasAssistant,
+        browser: !!this.#host.browserTool,
+        pool: this.#pool,
+        asks: approval !== 'yolo',
+        maxWorkers,
+        workersOff: this.#workersOff,
+        project,
+        merge: !!this.record.merge,
+      }),
+    );
     this.#writeOverlay();
 
     const args = ['--config', this.#overlayFile, '--append-system-prompt', promptFile, '--approval-mode', approval];
@@ -709,7 +721,10 @@ export class Session {
       await Promise.all([
         omp.request({ type: 'set_subagent_subscription', level: 'events' }),
         omp.request({ type: 'set_event_filter', events: null, messageUpdates: 'delta' }),
-        omp.request({ type: 'set_host_tools', tools: [BROWSER_TOOL, ...(hasAssistant ? [ASSISTANT_TOOL] : []), ...(project && this.record.merge ? [MERGE_TOOL] : [])] }),
+        omp.request({
+          type: 'set_host_tools',
+          tools: [...(this.#host.browserTool ? [BROWSER_TOOL] : []), ...(hasAssistant ? [ASSISTANT_TOOL] : []), ...(project && this.record.merge ? [MERGE_TOOL] : [])],
+        }),
       ]);
       signal.throwIfAborted();
       await this.#refreshState();
@@ -1875,6 +1890,7 @@ export class Session {
     if (call.toolName === BROWSER_TOOL.name) {
       return this.#answer(id, signal => {
         if (!BROWSER_TOOL.parameters.properties.action.enum.includes(args.action as BrowserAction)) throw new Error(`Unknown browser action ${String(args.action)}`);
+        if (!this.#host.browserTool) throw new Error('Browser tab control requires Arkride desktop.');
         return this.#host.browserTool(args as unknown as BrowserToolArgs, signal);
       });
     }

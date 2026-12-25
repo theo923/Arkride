@@ -59,7 +59,10 @@ export async function returned(port: number): Promise<boolean> {
 
 /** `disconnected` is told whether the desktop left for an update. */
 export async function connect({ port, token }: Desktop, tools: Tools, disconnected: (updating: boolean) => void): Promise<{ bridge: Bridge; resume: string }> {
-  const socket = open(port);
+  return connectSocket(open(port), token, disconnected, tools);
+}
+
+export async function connectSocket(socket: WebSocket, token: string, disconnected: (updating: boolean) => void, tools?: Tools) {
   const auth = Promise.withResolvers<{ bridge: Bridge; resume: string }>();
   const timer = setTimeout(() => auth.reject(new Error('Connection timed out. Generate a new code and try again.')), 10000);
   socket.onopen = () => socket.send(JSON.stringify({ token }));
@@ -86,20 +89,21 @@ export async function connect({ port, token }: Desktop, tools: Tools, disconnect
   }
 }
 
-function session(socket: WebSocket, tools: Tools, disconnected: (updating: boolean) => void): Bridge {
+function session(socket: WebSocket, tools: Tools | undefined, disconnected: (updating: boolean) => void): Bridge {
   let nextId = 0;
   let updating = false;
   const pending = new Map<number, PromiseWithResolvers<unknown>>();
   const listeners = new Set<(message: Push) => void>();
-  const lost = new Error('Disconnected from Arkride desktop.');
+  const lost = new Error(tools ? 'Disconnected from Arkride desktop.' : 'Disconnected from Arkride.');
   socket.onclose = () => {
     for (const request of pending.values()) request.reject(lost);
     pending.clear();
     listeners.clear();
-    tools.stop();
+    tools?.stop();
     disconnected(updating);
   };
   async function runTool(id: number, args: unknown) {
+    if (!tools) return socket.close();
     let toolResult;
     try {
       toolResult = { id, content: await tools.run(id, args) };
@@ -125,7 +129,7 @@ function session(socket: WebSocket, tools: Tools, disconnected: (updating: boole
       return;
     }
     if (message?.tool) return void runTool(message.tool.id, message.tool.args);
-    if (message?.toolCancel !== undefined) return tools.cancel(message.toolCancel);
+    if (message?.toolCancel !== undefined) return tools?.cancel(message.toolCancel);
     const request = pending.get(message?.id);
     if (!request) return;
     pending.delete(message.id);
@@ -134,6 +138,11 @@ function session(socket: WebSocket, tools: Tools, disconnected: (updating: boole
   };
   async function call(method: string, ...args: unknown[]) {
     if (socket.readyState !== WebSocket.OPEN) throw lost;
+    if (!tools && method === 'openLink') {
+      const url = args[0];
+      if (typeof url === 'string' && /^https?:\/\//i.test(url)) window.open(url, '_blank', 'noopener,noreferrer');
+      return;
+    }
     const id = ++nextId;
     const text = JSON.stringify({ id, method, args });
     checkRequestSize(text);

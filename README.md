@@ -59,9 +59,11 @@ Installers for Windows and macOS are on the [releases page](https://github.com/t
 
 ## Docker on Unraid
 
-Run one container on the NAS and use Arkride from a browser. It streams one shared desktop over HTTPS. The React interface, Electron backend, Git and omp run together. Arkride uses `arkride.json` and omp keeps its own databases and transcripts, so there is no database server to install.
+Open Arkride directly in your browser. The NAS serves the React interface over HTTPS and sends live updates over a secure WebSocket. Node.js, Git and omp run in one container. No Electron, VNC, browser extension or database server is required.
 
-Enable Docker and copy this source tree, including `.dockerignore`, to a folder **outside** the data and project shares. Create a dedicated writable projects share (default `/mnt/user/projects`, UID 99, GID 100). Reserve a private folder for appdata (default `/mnt/user/appdata/arkride`): the container takes ownership of its contents. Choose **one** installation method. Never run two containers against the same appdata.
+**Upgrading from the streamed desktop?** Stop the old container and back up both shares first. Keep the same mounts, UID, GID and ports. The new web login and certificate replace the old desktop login and certificate. Settings and sessions stay under `/config/arkride`. If you use Open WebUI, re-enter its API key in Settings; the web service cannot decrypt Electron's saved key.
+
+Enable Docker and copy this source tree, including `.dockerignore`, to a folder **outside** the data and project shares. Create a dedicated writable projects share (default `/mnt/user/projects`, UID 99, GID 100). Reserve a private folder for appdata (default `/mnt/user/appdata/arkride`): the container takes ownership of this directory, not its existing contents. Choose **one** installation method. Never run two containers against the same appdata.
 
 ### Unraid template (no Compose required)
 
@@ -73,9 +75,9 @@ Enable Docker and copy this source tree, including `.dockerignore`, to a folder 
    ```
 
 2. Go to **Docker → Add Container → Template → arkride** under user templates. Check the port and both paths, then click **Apply**. The bridge port is published on all host interfaces. Use Compose instead to bind to one private IP. Enable **Autostart** on the Docker tab if desired.
-3. Once the logs show `all services started`, run `docker exec -it Arkride webauth-user add owner` in the Unraid terminal. Set a unique password, then select **WebUI** from the container menu.
+3. Once the logs show `Arkride HTTPS listening`, run `docker exec Arkride cat /config/arkride/owner-password` in the Unraid terminal. Keep this generated password private. Select **WebUI** from the container menu.
 
-Use `docker exec -it Arkride webauth-user update owner` to change the password. The GitHub Actions workflow publishes `ghcr.io/theo923/arkride:latest` when changes reach `main` and version tags when they are pushed. After a new image is published, use **Force Update** in Unraid to pull it.
+The GitHub Actions workflow publishes `ghcr.io/theo923/arkride:latest` when changes reach `main` and version tags when they are pushed. After a new image is published, use **Force Update** in Unraid to pull it.
 
 ### Docker Compose
 
@@ -97,21 +99,25 @@ Use `docker exec -it Arkride webauth-user update owner` to change the password. 
    docker compose logs -f arkride
    ```
 
-   Once you see `all services started`, press Ctrl+C to leave the logs. Create the web login once and enter a unique password at the prompt:
+   Once you see `Arkride HTTPS listening`, press Ctrl+C to leave the logs. Read the generated owner password:
 
    ```sh
-   docker compose exec arkride webauth-user add owner
+   docker compose exec arkride cat /config/arkride/owner-password
    ```
 
-To change the password use `docker compose exec arkride webauth-user update owner`. To update, replace the source, preserve `.env` and run `docker compose up -d --build` again.
+To update, replace the source, preserve `.env` and run `docker compose up -d --build` again.
 
 ### Browser access and backups
 
-Open `https://192.168.1.20:5843` with your IP and port. The first certificate is self-signed; [certificate options](https://github.com/jlesage/docker-baseimage-gui#certificates). Log in as `owner`. Select **Sign in** to connect omp separately. Use a provider with an API key or device sign-in; callbacks to localhost in your browser won't reach the container. Open projects under `/projects`.
+Open `https://192.168.1.20:5843` with your IP and port. The initial certificate is self-signed. For a trusted certificate, supply a matching PEM chain and key as `/config/arkride/server.crt` and `server.key`, readable by the configured UID, then restart. With a reverse proxy, use a dedicated HTTPS hostname, forward to HTTPS port 5800, preserve the original Host including any port and enable WebSocket upgrades for `/arkride`.
 
-Close the browser tab to leave work running. The desktop, files and credentials are shared by every connected browser. The Chrome/Edge extension and Orbit on another computer cannot pair with this container.
+Enter the owner password. A tab stays signed in for up to 12 hours or until the service restarts. To rotate the password, stop the container, remove only `arkride/owner-password` in the appdata share, then start it and read the new password.
 
-**Keep it on a trusted LAN or VPN.** Anyone with access can run commands and change mounted files. Never forward the port publicly or mount the Docker socket. Only mount projects you trust. The container runs Electron as a non-root user with Chromium's OS sandbox disabled, without privileged Docker access. Treat appdata as sensitive: there is no desktop keyring.
+To connect omp, run `docker exec -it Arkride arkride-login` (Compose: `docker compose exec arkride arkride-login`). Use an API key or device sign-in; localhost callbacks in your browser won't reach the container. Select **Check again**. Choose an existing folder under `/projects` by name or relative path, such as `team/site`.
+
+Close the tab to leave work running. Each browser has its own view of the same projects, sessions and provider accounts. The Chrome/Edge extension and Orbit still require Arkride desktop.
+
+**Keep it on a trusted LAN or VPN.** Anyone with access can run commands and change mounted files. Never forward the port publicly or mount the Docker socket. Only mount projects you trust. The server and agents run as the configured non-root UID. Treat appdata as sensitive: it contains both the encrypted Open WebUI key and its encryption key.
 
 For backups, stop the container in Unraid or with `docker compose stop`, back up both shares, then start it again. `/config` holds the login, settings, isolated copies, omp credentials and history.
 

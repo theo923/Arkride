@@ -820,6 +820,18 @@ input[type=checkbox], input[type=radio] { accent-color: var(--accent); }
 .recent-summary { grid-column: 2 / -1; font-size: 12.5px; color: var(--muted); }
 
 /* Onboarding */
+.web-login { height: 100%; overflow: auto; display: grid; padding: 24px; }
+.web-login > * { margin: auto; display: grid; gap: 20px; width: min(100%, 340px); }
+.web-login h1 { font: 600 26px/1.25 var(--display); letter-spacing: -.02em; }
+.web-login label, .web-folder label { display: grid; gap: 7px; }
+.web-login input, .web-login button { min-height: 40px; width: 100%; }
+.web-login button { justify-content: center; }
+.web-login details { color: var(--muted); }
+.web-login summary { cursor: pointer; }
+.web-login details p { margin: 12px 0 6px; }
+.web-login code { display: block; overflow-wrap: anywhere; user-select: all; color: var(--fg); }
+.web-folder { display: grid; padding: 20px 16px; gap: 12px; overflow-wrap: anywhere; }
+
 .onboarding { height: 100%; display: grid; grid-template-rows: 40px minmax(0, 1fr); }
 .onboarding > header { app-region: drag; }
 .onboarding > main { overflow-y: auto; display: grid; padding: 0 24px 40px; }

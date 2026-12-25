@@ -8,14 +8,14 @@
   <Project>https://github.com/theo923/Arkride</Project>
   <Support>https://github.com/theo923/Arkride/issues</Support>
   <ReadMe>https://github.com/theo923/Arkride#docker-on-unraid</ReadMe>
-  <Overview>Run omp coding sessions in one shared Arkride desktop over HTTPS. Anyone who can sign in can run commands and edit mounted files. Use only on a trusted LAN or VPN.</Overview>
-  <Requires>After startup, create a login in the Unraid terminal: docker exec -it Arkride webauth-user add owner</Requires>
+  <Overview>Run omp on the NAS and open Arkride directly in your browser over HTTPS. Anyone who can sign in can run commands and edit mounted files. Use only on a trusted LAN or VPN.</Overview>
+  <Requires>After startup, read the owner password in the Unraid terminal: docker exec Arkride cat /config/arkride/owner-password</Requires>
   <Category>Tools: Productivity:</Category>
   <WebUI>https://[IP]:[PORT:5800]/</WebUI>
   <Icon>https://raw.githubusercontent.com/theo923/Arkride/main/build/icon.png</Icon>
-  <ExtraParams>--hostname=arkride --shm-size=512m</ExtraParams>
+  <ExtraParams>--hostname=arkride</ExtraParams>
   <Config Name="Web UI (HTTPS)" Target="5800" Default="5843" Mode="tcp" Description="Published on all host interfaces. Do not forward this port to the internet." Type="Port" Display="always" Required="true" Mask="false">5843</Config>
-  <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/arkride" Mode="rw" Description="Dedicated private folder for credentials, databases, history and isolated copies. Arkride takes ownership of its contents." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/arkride</Config>
+  <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/arkride" Mode="rw" Description="Dedicated private folder for credentials, databases, history and isolated copies. Existing files must be accessible to the configured UID." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/arkride</Config>
   <Config Name="Projects" Target="/projects" Default="/mnt/user/projects" Mode="rw" Description="Only share projects that agents may edit. Open them under /projects in Arkride." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/projects</Config>
   <Config Name="User ID" Target="USER_ID" Default="99" Mode="" Description="UID with write access to the projects share." Type="Variable" Display="advanced" Required="true" Mask="false">99</Config>
   <Config Name="Group ID" Target="GROUP_ID" Default="100" Mode="" Description="GID with write access to the projects share." Type="Variable" Display="advanced" Required="true" Mask="false">100</Config>

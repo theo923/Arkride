@@ -1,4 +1,4 @@
-import { safeStorage } from 'electron';
+import type { Cipher } from './persist.ts';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import type { Project, Settings } from '../shared/types.ts';
 import { clampReportMinutes, clampTokenCheck, clampWorkers, DEFAULT_WORKERS, WORKER_TOKEN_CHECK } from '../shared/limits.ts';
@@ -46,9 +46,10 @@ export class Store {
   /** Where a saved file that could not be parsed was moved; the app then started empty. */
   readonly damaged: string | undefined;
   #file: string;
-  #key = createSecret(safeStorage, () => appendLog(this.folder, 'The saved Open WebUI key cannot be decrypted. It is kept until a new one is entered in Settings.'));
+  #key;
 
-  constructor(folder: string) {
+  constructor(folder: string, cipher: Cipher) {
+    this.#key = createSecret(cipher, () => appendLog(folder, 'The saved Open WebUI key cannot be decrypted. It is kept until a new one is entered in Settings.'));
     this.folder = folder;
     mkdirSync(folder, { recursive: true });
     this.#file = adoptStoreFile(folder);

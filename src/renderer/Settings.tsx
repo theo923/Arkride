@@ -8,7 +8,7 @@ import { BrowserAccess } from './BrowserAccess.tsx';
 import { Icon } from './Icon.tsx';
 import { McpSettings } from './McpSettings.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
-import { WINDOWS } from './platform.ts';
+import { WEB, WINDOWS } from './platform.ts';
 import { errorText, loadModels, loadWebui, set, showWebui, useStore } from './store.ts';
 import { WorkplaceChoice } from './WorkplaceChoice.tsx';
 
@@ -435,13 +435,17 @@ export function Settings() {
         <div className="settings-body">
           <div {...panel('omp', tab)}>
             {window.arkride.browserAccess && tab === 'omp' && <BrowserAccess access={window.arkride.browserAccess} />}
-            <label className="check">
-              <input type="checkbox" checked={settings.updateExtension !== false} onChange={event => setSettings({ ...settings, updateExtension: event.target.checked })} />
-              Update the browser extension with Arkride
-            </label>
-            <p className="faint">After an update, open side panels load the new version and reconnect by themselves. When off, they need a new code.</p>
+            {!WEB && (
+              <>
+                <label className="check">
+                  <input type="checkbox" checked={settings.updateExtension !== false} onChange={event => setSettings({ ...settings, updateExtension: event.target.checked })} />
+                  Update the browser extension with Arkride
+                </label>
+                <p className="faint">After an update, open side panels load the new version and reconnect by themselves. When off, they need a new code.</p>
+              </>
+            )}
             <label>
-              Path to {WINDOWS ? 'omp.exe' : 'omp'}
+              Path to {!WEB && WINDOWS ? 'omp.exe' : 'omp'}
               <input type="text" placeholder="Found automatically" value={settings.ompPath} onChange={event => setSettings({ ...settings, ompPath: event.target.value.trim() })} />
             </label>
             <p className="faint">The path applies when a session next starts.</p>
@@ -479,16 +483,20 @@ export function Settings() {
               Show progress bars
             </label>
             <p className="faint">Progress is an estimate. It may go down as more work is discovered.</p>
-            <label className="check">
-              <input type="checkbox" checked={settings.desktopNotifications !== false} onChange={event => setSettings({ ...settings, desktopNotifications: event.target.checked })} />
-              Show desktop notifications
-            </label>
-            <p className="faint">Tells you when a session needs you or work finishes while you are elsewhere.</p>
-            <label className="check">
-              <input type="checkbox" checked={settings.orbit === true} onChange={event => setSettings({ ...settings, orbit: event.target.checked })} />
-              Let Orbit use these sessions
-            </label>
-            <p className="faint">Orbit on this computer lists them on your paired iPhone, where you can read them, send messages, answer questions and switch models.</p>
+            {!WEB && (
+              <>
+                <label className="check">
+                  <input type="checkbox" checked={settings.desktopNotifications !== false} onChange={event => setSettings({ ...settings, desktopNotifications: event.target.checked })} />
+                  Show desktop notifications
+                </label>
+                <p className="faint">Tells you when a session needs you or work finishes while you are elsewhere.</p>
+                <label className="check">
+                  <input type="checkbox" checked={settings.orbit === true} onChange={event => setSettings({ ...settings, orbit: event.target.checked })} />
+                  Let Orbit use these sessions
+                </label>
+                <p className="faint">Orbit on this computer lists them on your paired iPhone, where you can read them, send messages, answer questions and switch models.</p>
+              </>
+            )}
           </div>
 
           <div {...panel('accounts', tab)}>
