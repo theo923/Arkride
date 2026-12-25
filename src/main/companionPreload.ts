@@ -5,7 +5,7 @@ const bridge: CompanionBridge = {
   onState: listener => void ipcRenderer.on('companion:state', (_event, state: CompanionState) => listener(state)),
   ready: () => ipcRenderer.send('companion:ready'),
   open: () => ipcRenderer.send('companion:open'),
-  hide: () => ipcRenderer.send('companion:hide'),
+  menu: () => ipcRenderer.send('companion:menu'),
   move: (dx, dy) => ipcRenderer.send('companion:move', dx, dy),
   hover: over => ipcRenderer.send('companion:hover', over),
 };

@@ -35,7 +35,7 @@ Arkride also keeps working in the tray when you close the window and notifies yo
 
 Turn on **Show the desktop companion** in **Settings → omp** (off by default, desktop app only) and a small creature floats above your other windows. It shows one session: one that needs your answer first, else one at work, else one that finished or failed since you last looked at Arkride; among several, the latest. It animates what that session is doing, such as reading, editing, running a command or waiting for its workers.
 
-Click it to bring Arkride forward on that session, and drag it wherever you like. Clicks around it go to the windows underneath. It stays while Arkride is in the tray and goes when Arkride quits.
+Click the creature or its bubble to bring Arkride forward on that session. Right-click either for **Open Arkride** or **Hide companion**. Hiding turns the setting off. Drag the creature wherever you like. Clicks around it go to the windows underneath. It stays while Arkride is in the tray and goes when Arkride quits.
 
 ## Projects
 

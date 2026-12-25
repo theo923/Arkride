@@ -123,7 +123,6 @@ function Desktop() {
   const [state, setState] = useState<CompanionState>(() => (window.companion ? { mood: 'idle', title: '', detail: '', workers: 0, others: 0 } : preview()));
   // What the bubble last said, kept while it fades out.
   const [said, setSaid] = useState(state);
-  const [over, setOver] = useState(false);
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
 
   useEffect(() => {
@@ -140,7 +139,6 @@ function Desktop() {
     const set = (next: boolean) => {
       if (next === last || drag.current) return;
       last = next;
-      setOver(next);
       window.companion?.hover(next);
     };
     const moved = (event: MouseEvent) => set(event.target instanceof Element && event.target.closest('button') !== null);
@@ -181,10 +179,9 @@ function Desktop() {
   return (
     <main
       className="companion"
-      data-over={over || undefined}
       onContextMenu={event => {
         event.preventDefault();
-        window.companion?.hide();
+        if (event.target instanceof Element && event.target.closest('button')) window.companion?.menu();
       }}
     >
       <button type="button" className={talking ? 'bubble on' : 'bubble'} data-mood={said.mood} onClick={() => window.companion?.open()} tabIndex={talking ? 0 : -1} aria-hidden={!talking}>
@@ -224,11 +221,6 @@ function Desktop() {
         // Keyboard activation only; the pointer is handled above.
         onClick={event => event.detail === 0 && window.companion?.open()}
       />
-      <button type="button" className="close" aria-label="Hide companion" onClick={() => window.companion?.hide()}>
-        <svg viewBox="0 0 10 10" aria-hidden="true">
-          <path d="M2 2l6 6M8 2l-6 6" />
-        </svg>
-      </button>
     </main>
   );
 }

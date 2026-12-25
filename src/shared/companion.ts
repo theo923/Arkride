@@ -25,8 +25,8 @@ export interface CompanionBridge {
   ready(): void;
   /** Bring Arkride forward on the session shown. */
   open(): void;
-  /** Turn the companion off. */
-  hide(): void;
+  /** Show the companion's context menu. */
+  menu(): void;
   /** Move the window by this many screen pixels. */
   move(dx: number, dy: number): void;
   /** true while the pointer is over something drawn; elsewhere clicks pass through the window. */

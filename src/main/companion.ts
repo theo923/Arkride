@@ -1,4 +1,4 @@
-import { BrowserWindow, ipcMain, type IpcMainEvent, screen } from 'electron';
+import { BrowserWindow, ipcMain, type IpcMainEvent, Menu, screen } from 'electron';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -44,11 +44,28 @@ export class Companion {
       this.#sent = undefined;
       this.#send();
     });
-    this.#on('companion:open', () => {
+    const open = () => {
       this.#host.open(this.#shown);
       this.seen();
+    };
+    this.#on('companion:open', open);
+    this.#on('companion:menu', () => {
+      const window = this.#window!;
+      // On Windows, Escape goes to the foreground app unless the popup's owner has focus.
+      if (process.platform === 'win32') {
+        window.setFocusable(true);
+        window.focus();
+      }
+      Menu.buildFromTemplate([
+        { label: 'Open Arkride', click: open },
+        { label: 'Hide companion', click: () => this.#host.hide() },
+      ]).popup({
+        window,
+        callback: () => {
+          if (process.platform === 'win32' && !window.isDestroyed()) window.setFocusable(false);
+        },
+      });
     });
-    this.#on('companion:hide', () => this.#host.hide());
     this.#on('companion:move', (dx, dy) => {
       if (typeof dx === 'number' && typeof dy === 'number' && Number.isFinite(dx) && Number.isFinite(dy)) this.#move(dx, dy);
     });
