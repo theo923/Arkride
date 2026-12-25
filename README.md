@@ -65,10 +65,9 @@ Enable Docker and copy this source tree, including `.dockerignore`, to a folder 
 
 ### Unraid template (no Compose required)
 
-1. From the source folder in the Unraid terminal, build the image and install the [Docker template](unraid/arkride.xml):
+1. Install the [Docker template](unraid/arkride.xml) from the repo:
 
    ```sh
-   docker build -t localhost/arkride:local .
    mkdir -p /boot/config/plugins/dockerMan/templates-user
    cp -n unraid/arkride.xml /boot/config/plugins/dockerMan/templates-user/my-arkride.xml
    ```
@@ -76,7 +75,7 @@ Enable Docker and copy this source tree, including `.dockerignore`, to a folder 
 2. Go to **Docker → Add Container → Template → arkride** under user templates. Check the port and both paths, then click **Apply**. The bridge port is published on all host interfaces. Use Compose instead to bind to one private IP. Enable **Autostart** on the Docker tab if desired.
 3. Once the logs show `all services started`, run `docker exec -it arkride webauth-user add owner` in the Unraid terminal. Set a unique password, then select **WebUI** from the container menu.
 
-Use `docker exec -it arkride webauth-user update owner` to change the password. To update the local image, rebuild it from the updated source, then **Edit → Apply** in Unraid to recreate the container. Do not use **Force Update**: there is no registry image to pull.
+Use `docker exec -it arkride webauth-user update owner` to change the password. The GitHub Actions workflow publishes `ghcr.io/theo923/arkride:latest` when changes reach `main` and version tags when they are pushed. After a new image is published, use **Force Update** in Unraid to pull it.
 
 ### Docker Compose
 
