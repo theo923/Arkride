@@ -20,6 +20,8 @@ async function fixture(t: TestContext) {
   const list = [session];
   const view = { meta: idle, items: [] as Item[], state: quiet };
   const host: OrbitHost = {
+    workspace: () => assert.fail('Not for these routes'),
+    call: () => assert.fail('Not for these routes'),
     sessions: () => list,
     snapshot: async id => ({ id, ...view.state, agents: [{ meta: view.meta, items: view.items }] }),
     prompt: async (...args) => {

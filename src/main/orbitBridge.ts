@@ -5,23 +5,25 @@ import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
-import type { AgentMeta, AgentPatch, Item, ModelInfo, SessionSnapshot, SessionState, TodoPhase, UiAnswer, UiRequest } from '../shared/types.ts';
+import type { AgentMeta, AgentPatch, Item, ModelInfo, SessionState, TodoPhase, UiAnswer, UiRequest } from '../shared/types.ts';
+import { cut, MAX_TEXT, OrbitWorkspace, validAnswer, type WorkspaceHost } from './orbitWorkspace.ts';
 
 // Lets Orbit, the iPhone remote, work with Arkride's sessions as it does with omp's own: the same list and link that
-// `omp collab list|link --json` print, and behind the link omp's collab protocol, version 3. Nothing leaves this
-// computer: the link leads to this server, not to omp's relay.
+// `omp collab list|link --json` print, and behind the link omp's collab protocol, version 3. What omp has no protocol
+// for, the workers and the projects, is in orbitWorkspace.ts. Nothing leaves this computer: the link leads to this
+// server, not to omp's relay.
 
 const LOOPBACK = '127.0.0.1';
 const PROTOCOL = 3;
 const MAX_LISTED = 50;
 const MAX_GUESTS = 8;
 const MAX_BODY = 64 * 1024;
+/** An action can carry pictures. */
+const MAX_ACTION = 12 * 1024 * 1024;
 const MAX_FRAME = 256 * 1024;
 const MAX_QUEUED_BYTES = 64 * 1024 * 1024;
 const HELLO_TIMEOUT = 5000;
 const CHUNK = 100;
-/** What Orbit keeps of a message; a tool's output it cuts to less. */
-const MAX_TEXT = 16_000;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
 /** Before the encrypted part: four bytes the relay uses, zero here, then the IV. */
@@ -40,10 +42,9 @@ export interface OrbitSession {
   needsInput: boolean;
 }
 
-export interface OrbitHost {
+export interface OrbitHost extends WorkspaceHost {
   /** Every session, the ones to show first first. */
   sessions(): OrbitSession[];
-  snapshot(id: string): Promise<SessionSnapshot>;
   prompt(id: string, text: string, queue: boolean): Promise<unknown>;
   abort(id: string): Promise<unknown>;
   answer(id: string, requestId: string, answer: UiAnswer): void;
@@ -53,8 +54,6 @@ export interface OrbitHost {
 }
 
 const same = (a: string, b: string) => timingSafeEqual(createHash('sha256').update(a).digest(), createHash('sha256').update(b).digest());
-
-const cut = (text: string) => (text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}\n…` : text);
 
 /** The model as omp's frames and Orbit's extension describe it. */
 function modelOf(model: string, name?: string) {
@@ -91,9 +90,8 @@ function requestOf(reqId: number, { method, title, message, options, optionDetai
 }
 
 function answerOf(request: UiRequest, value: string): UiAnswer | undefined {
-  if (request.method === 'confirm') return value === 'Yes' || value === 'No' ? { confirmed: value === 'Yes' } : undefined;
-  if (request.method === 'select') return request.options?.includes(value) ? { value } : undefined;
-  return request.method === 'editor' || (request.method === 'input' && !request.secret) ? { value } : undefined;
+  if (request.method !== 'confirm') return validAnswer(request, { value });
+  return value === 'Yes' || value === 'No' ? { confirmed: value === 'Yes' } : undefined;
 }
 
 /** One Orbit connection to one session. */
@@ -297,6 +295,7 @@ class Guest {
 
 export class OrbitBridge {
   #host: OrbitHost;
+  #workspace: OrbitWorkspace;
   /** Where Orbit finds the port and token of the running Arkride. */
   #file: string;
   #server?: Server;
@@ -307,15 +306,21 @@ export class OrbitBridge {
   /** Every link is derived from it, so a session keeps the same one for as long as this runs. */
   #secret = Buffer.alloc(0);
 
-  constructor(folder: string, host: OrbitHost) {
+  /** `handOff` is for tests: see `OrbitWorkspace`. */
+  constructor(folder: string, host: OrbitHost, handOff?: () => Promise<unknown>) {
     this.#file = join(folder, 'orbit.json');
     this.#host = host;
+    this.#workspace = new OrbitWorkspace(host, handOff);
   }
 
   async start() {
     if (this.#server) return;
     const server = createServer((request, response) => {
-      const answer = (status: number, body: object) => response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(body));
+      // Half an emoji, left where a text was cut, would make the whole answer unreadable on the phone.
+      const answer = (status: number, body: object) =>
+        response
+          .writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          .end(JSON.stringify(body, (_key, value: unknown) => (typeof value === 'string' ? value.toWellFormed() : value)));
       this.#handle(request).then(
         body => answer(body ? 200 : 404, body ?? { error: 'Not found' }),
         (error: Error) => answer(400, { error: error.message }),
@@ -369,10 +374,11 @@ export class OrbitBridge {
   async #handle(request: IncomingMessage): Promise<object | undefined> {
     const token = /^Bearer (\S+)$/.exec(request.headers.authorization ?? '')?.[1];
     if (request.method !== 'POST' || !this.#local(request) || !token || !same(token, this.#token)) return undefined;
+    const max = request.url === '/do' ? MAX_ACTION : MAX_BODY;
     let body = '';
     for await (const part of request.setEncoding('utf8')) {
       body += part;
-      if (body.length > MAX_BODY) throw new Error('Request too large');
+      if (body.length > max) throw new Error('Request too large');
     }
     const input = JSON.parse(body) as Record<string, unknown>;
     if (request.url === '/list')
@@ -383,11 +389,11 @@ export class OrbitBridge {
           .slice(0, MAX_LISTED)
           .map(session => this.#row(session)),
       };
+    if (request.url !== '/link' && request.url !== '/ask') return this.#workspace.handle(request.url, input);
     const session = this.#host.sessions().find(entry => entry.id === input.id);
     if (!session) return undefined;
     if (request.url === '/link') return this.#link(session, input.view === true);
-    if (request.url === '/ask') return this.#ask(session, input);
-    return undefined;
+    return this.#ask(session, input);
   }
 
   /** As in `omp collab list --json`, with `project` and `ompSessionId` added. */
