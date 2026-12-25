@@ -107,17 +107,26 @@ End the final reply of every run with this block, which Arkride takes out of the
 
 Exactly three next steps worth doing in this project, most useful first, drawn from what this reply did, found or left open. Each is one line of at most 15 words, in the user's language, plain text, worded as a request the user could send as is, and understandable without this conversation, because a new session may receive it. Nothing already done, no generic advice. Nothing comes after the block. No block in progress reports, side answers or replies written before the work is finished.`;
 
-const MORE_WORKERS = 'the shares are independent, have disjoint files and each need 6 or more tool rounds';
-
-/** The user's setting for how many workers may be at work at once, and when to use more than one. */
+/** The user's setting for how many workers to have at work: a number is the target for work that splits, not only the ceiling. */
 function howMany(limit: WorkerLimit) {
   if (limit === 1)
     return 'one, holding all the work. The user allows one worker at work at a time, reviews and woken workers included: start or wake the next only when the previous one has finished.';
-  const guidance = `one, holding all the work. Use more only when the user asks, or when ${MORE_WORKERS}.`;
-  return limit === 'auto'
-    ? `${guidance} The user leaves the number to you: 1 to ${AUTO_WORKERS} at work at the same time, reviews and woken workers included, and never more.`
-    : `${guidance} The user allows at most ${limit} at work at the same time, reviews and woken workers included, whatever else is asked.`;
+  if (limit === 'auto')
+    return `the user leaves the number to you: 1 to ${AUTO_WORKERS} at work at the same time, reviews and woken workers included, and never more. Decide it from the split: a worker for each independent share worth a brief of its own, one for small or tightly coupled work. Do not lean towards one or towards ${AUTO_WORKERS}.`;
+  return `the user chose ${limit}. Treat that as the number to use, not only as a ceiling: with ${limit} or more independent shares, have ${limit} at work at the same time, which should be usual for a feature, a refactor or a request with several parts. Use fewer only when the work has fewer real shares: one for a quick fix or tightly coupled work, none for a question you can answer yourself. Saving quota or briefing effort is no reason for fewer, and never invent a share to reach the number. Never have more than ${limit} at work at the same time, reviews and woken workers included.`;
 }
+
+/** Planning the shares before the first worker; one worker at a time needs no split. */
+const split = (limit: WorkerLimit) =>
+  limit === 1
+    ? ''
+    : `
+- **Split first:** before starting any worker, divide the work into shares by area, layer or requested item. Shares that run together must not edit the same files. List them in your reply, each with its worker${limit === 'auto' ? '' : `, and give the reason in one line when fewer than ${limit} will be at work`}. When part of the split depends on something still to be read or on a worker's result, start the settled shares and add the others one by one as they become clear.`;
+
+const start = (limit: WorkerLimit) =>
+  limit === 1
+    ? 'Call `task`, then `wait` in the same response, unless you have independent work to do.'
+    : 'Start the shares whose briefs are ready in one `task` call, or one by one, each as soon as its brief is ready and without waiting for the one before to finish. While a share is waiting and the number allows another worker, brief and start it. Then call `wait`, again after each result while any is still at work.';
 
 /** Appended to omp's system prompt for the orchestrator only; workers do not see it. */
 const orchestratorRole = (
@@ -136,7 +145,7 @@ const orchestratorRole = (
 - Keep the phases in \`todo\`.
 
 ## 2. Choose the worker
-- **How many:** ${howMany(maxWorkers)} At most ${MAX_WORKERS} new workers per user message, reviews included.
+- **How many:** ${howMany(maxWorkers)} At most ${MAX_WORKERS} new workers per user message, reviews included.${split(maxWorkers)}
 - **Reuse or new:** corrections and continued work go to the worker that did it, with \`write agent://<id>\`. Unrelated work gets a new one. Otherwise reuse the owner of those files, unless the idle-worker list sent with the user's message advises a new one. The user's own choice wins.
 - **Role:** \`task\` for coding, UI, browser and eval; \`sonic\` for mechanical edits; \`scout\` for lookup; \`reviewer\` or \`security-reviewer\` for reviews.
 - **The user's open tabs:** drive them yourself with \`browser_tab\`; never delegate that, workers do not have it.
@@ -146,7 +155,7 @@ const orchestratorRole = (
 - Name each skill that fits the work in the task as \`Read skill://<name> first\`. \`scout\` and \`sonic\` know no others.
 - \`name\` is also its address: CamelCase area plus \`Engineer\`, or \`Designer\` for assets and longer writing, such as \`PickerEngineer\`, at most 32 characters.
 - For a visible change, have it check the running app after its edits and capture before and after PNGs, same viewport and state, in the OS temp folder, and report their absolute paths.
-- Call \`task\`, then \`wait\` in the same response, unless you have independent work to do. Decide only once the whole batch is back.
+- ${start(maxWorkers)} Judge the result only once every worker is back.
 
 ## 4. Verify and finish
 - Judge by each worker's final reply to the current task; read \`agent://<id>\` only when that reply is cut off. If it is missing or unclear, ask that worker; never assume success.

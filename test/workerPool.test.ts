@@ -248,12 +248,21 @@ test('a saved worker limit is auto or held to 1 to 5, and auto runs up to 3', ()
   assert.deepEqual(([4, 'auto', 9] as const).map(workerCap), [4, 3, 5]);
 });
 
-test('the orchestrator is told how many workers may be at work at once', () => {
-  const howMany = (maxWorkers: number | 'auto') => /\*\*How many:\*\*.*/.exec(orchestratorPrompt({ hasAssistant: false, pool: [], asks: false, maxWorkers }))![0];
+test('a chosen number of workers is the target and the ceiling, while auto leaves it to the orchestrator', () => {
+  const prompt = (maxWorkers: number | 'auto') => orchestratorPrompt({ hasAssistant: false, pool: [], asks: false, maxWorkers });
+  const howMany = (maxWorkers: number | 'auto') => /\*\*How many:\*\*.*/.exec(prompt(maxWorkers))![0];
   assert.match(howMany(1), /one worker at work at a time/);
-  assert.doesNotMatch(howMany(1), /Use more/);
-  assert.match(howMany(3), /at most 3 at work at the same time/);
+  for (const limit of [2, 3, 5]) {
+    assert.match(howMany(limit), new RegExp(`have ${limit} at work at the same time`));
+    assert.match(howMany(limit), new RegExp(`Never have more than ${limit} at work`));
+  }
   assert.match(howMany('auto'), /1 to 3 at work at the same time/);
+  assert.doesNotMatch(howMany('auto'), /the user chose/);
+  // One worker at a time holds all the work, so only the others plan a split.
+  assert.deepEqual(
+    ([1, 2, 'auto'] as const).map(limit => prompt(limit).includes('**Split first:**')),
+    [false, true, true],
+  );
 });
 
 test('role filters only remove active tools, preserving host tools, custom agents and narrower permissions', async t => {

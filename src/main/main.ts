@@ -32,6 +32,7 @@ import { installCommand } from '../shared/types.ts';
 import { readAdvisorFile, saveAdvisorFile, watchdogFiles } from './advisor.ts';
 import { allowNotifications, Background, notify, type Work } from './background.ts';
 import { BrowserBridge, dispatch } from './browserBridge.ts';
+import { OrbitBridge, type OrbitHost } from './orbitBridge.ts';
 import { adoptDataFolder, dropWebuiModels } from './migrate.ts';
 import { readImage } from './image.ts';
 import { openLocalPath } from './localPath.ts';
@@ -74,6 +75,7 @@ let background: Background | null = null;
 /** A quit is under way: closing the window no longer hides it. */
 let quitting = false;
 let store: Store;
+let orbit: OrbitBridge | undefined;
 let models: Promise<ModelList> | null = null;
 /** Slash commands by project path: they depend on the project's skills and command files. */
 const commandLists = new Map<string, Promise<CommandInfo[]>>();
@@ -242,6 +244,7 @@ const saver = createSaver(
 function changed() {
   saver.save();
   push({ type: 'app', app: snapshot() });
+  orbit?.refresh();
 }
 
 function webui(): OpenWebUI | null {
@@ -266,6 +269,7 @@ const host: SessionHost = {
   quota: () => refreshQuotaAgain(),
   push(id, state, agents) {
     push({ type: 'session', id, state, agents });
+    orbit?.push(id, state, agents.main);
     publishUpdate(); // Work and queued messages show up here.
     background?.refresh();
     // A settled session or a finished worker shows up here as an agent that is no longer at work.
@@ -1094,10 +1098,10 @@ const handlers = {
   },
   quit: () => void confirmQuit(),
   openSession: (id: string) => session(id).snapshot(),
-  chooseItem(id: string, target: string | { source: string; text: string }, action: 'todo' | 'now') {
+  chooseItem(id: string, target: string | { source: string; text: string }, action: 'todo' | 'now' | 'draft') {
     const item = chooseWork(recordOf(unmerging(id)), target, action);
     changed();
-    if (action === 'now') return handlers.prompt(id, `Resume and verify this task. Report it by its existing id:\n- ${item.id}: ${item.text}`, [], false);
+    if (action === 'now') return handlers.prompt(id, `Resume and verify this task. Report it by its existing id if it stays unfinished:\n- ${item.id}: ${item.text}`, [], false);
   },
   closeItem(id: string, version: string, resolved: boolean) {
     const record = recordOf(unmerging(id));
@@ -1193,6 +1197,7 @@ const handlers = {
       showProgressBars,
       desktopNotifications,
       updateExtension,
+      orbit: settings.orbit === true,
       preferredAccounts,
       disabledAccounts,
       fallbackModels: fallbacks,
@@ -1201,6 +1206,7 @@ const handlers = {
     // The tool is registered, and the orchestrator told its worker limit, when omp starts.
     if ((webui() !== null) !== hadAssistant || otherLimit || !isDeepStrictEqual(fallbacks, fallbackModels)) for (const entry of sessions.values()) entry.reload();
     if (progressReportMinutes !== reportedEvery) for (const entry of sessions.values()) entry.timeReports();
+    applyOrbit();
     changed();
     if (otherOmp) refreshQuotaAgain();
   },
@@ -1247,6 +1253,46 @@ const handlers = {
 export type Handlers = typeof handlers;
 
 const browser = new BrowserBridge((method, args) => dispatch(handlers, method, args), refreshStaleQuota);
+
+const orbitHost: OrbitHost = {
+  sessions: () =>
+    store.data.sessions
+      .flatMap(record => {
+        const project = store.data.projects.find(entry => entry.id === record.projectId);
+        if (!project) return [];
+        const live = sessions.get(record.id);
+        return {
+          id: record.id,
+          // omp ends the name of a transcript with the id of its session.
+          ompId: record.sessionFile && /_([0-9a-f-]{36})\.jsonl$/.exec(record.sessionFile)?.[1],
+          title: record.title,
+          project: project.name,
+          cwd: record.workspace?.cwd ?? project.path,
+          model: record.planner.model || live?.model || '',
+          busy: live?.isBusy ?? false,
+          needsInput: live?.needsInput ?? false,
+          updatedAt: record.updatedAt,
+        };
+      })
+      .sort((a, b) => Number(b.needsInput) - Number(a.needsInput) || Number(b.busy) - Number(a.busy) || b.updatedAt - a.updatedAt),
+  snapshot: async id => handlers.openSession(id),
+  prompt: async (id, text, queue) => handlers.prompt(id, text, [], queue),
+  abort: async id => handlers.abort(id),
+  answer: (id, requestId, answer) => handlers.answer(id, requestId, answer),
+  models: async () => (await handlers.models(false)).models,
+  setModel: async (id, model) => {
+    const { workers, workersOff } = recordOf(id);
+    await handlers.assign(id, { model, thinking: '' }, workers, workersOff);
+  },
+  skills: async id => (await handlers.commands(recordOf(id).projectId)).flatMap(({ name, description, source }) => (source === 'skill' ? { name: name.replace(/^skill:/, ''), description } : [])),
+};
+
+/** Follows the setting. */
+function applyOrbit() {
+  if (!store.data.settings.orbit) return orbit?.stop();
+  orbit ??= new OrbitBridge(store.folder, orbitHost);
+  orbit.start().catch((error: Error) => appendLog(store.folder, `Orbit cannot connect: ${error.message}`));
+}
 
 function trustDesktop(event: Electron.IpcMainInvokeEvent) {
   if (event.sender !== window?.webContents || event.senderFrame?.url.split(/[?#]/)[0] !== pathToFileURL(PAGE).href) throw new Error('Unknown sender');
@@ -1376,6 +1422,7 @@ else {
       saver.save();
       browser.restore(browserHandover).catch(error => appendLog(store.folder, `The browser panels could not be reconnected after the update: ${(error as Error).message}`));
     }
+    applyOrbit();
     // What a deletion that failed, or a crash during one, left on disk. Queued ahead of any new copy.
     for (const { id, projectId, isolated, workspace } of store.data.sessions) {
       const project = isolated && !workspace && existsSync(workspaces.folderOf(id)) && store.data.projects.find(entry => entry.id === projectId);
@@ -1451,6 +1498,7 @@ else {
   app.on('before-quit', event => {
     quitting = true;
     browser.stop();
+    orbit?.stop();
     background?.dispose(); // Stopping below is not work finishing.
     if (stopped || sessions.size === 0) return;
     event.preventDefault();

@@ -25,8 +25,12 @@ export function pinWork(record: Work, item: Omit<OpenItem, 'version'>) {
   record.openItems = old ? list.with(index, next) : [...list, next];
 }
 
-/** A fork can share the old list. Replace the item, never mutate it in place. */
-export function chooseWork(record: Work, target: string | { source: string; text: string }, action: 'todo' | 'now') {
+/**
+ * Saving keeps the item as a to-do. Work taken up, by a run (`now`) or the message box (`draft`), leaves the list;
+ * the reply or checklist of its run pins what is still unfinished.
+ * A fork can share the old list: replace the item, never mutate it in place.
+ */
+export function chooseWork(record: Work, target: string | { source: string; text: string }, action: 'todo' | 'now' | 'draft') {
   const list = record.openItems ?? [];
   let item: OpenItem;
   let index = -1;
@@ -40,9 +44,10 @@ export function chooseWork(record: Work, target: string | { source: string; text
     if (list.some(entry => entry.text === text)) throw new Error('That task is already on the list.');
     item = { id: randomUUID(), version: randomUUID(), kind: 'unfinished', text, source: target.source };
   }
-  if (action === 'todo') item.deferred = true;
-  else delete item.deferred;
-  record.openItems = index < 0 ? [...list, item] : list.with(index, item);
+  if (action === 'todo') {
+    item.deferred = true;
+    record.openItems = index < 0 ? [...list, item] : list.with(index, item);
+  } else closeWork(record, item.id);
   return item;
 }
 

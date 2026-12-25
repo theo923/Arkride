@@ -356,12 +356,12 @@ export interface WebuiSettings {
   approval: 'ask' | 'full';
 }
 
-/** How many workers may be at work at once: 1 to `MAX_WORKERS`, or `auto`. */
+/** How many workers to have at work at once: 1 to `MAX_WORKERS`, or `auto`. */
 export type WorkerLimit = number | 'auto';
 
 export interface Settings {
   ompPath: string;
-  /** The most workers at work at once; `auto` leaves 1 to `AUTO_WORKERS` to the orchestrator. */
+  /** The workers to have at work at once when the work splits, and never more; `auto` leaves 1 to `AUTO_WORKERS` to the orchestrator. */
   maxWorkers: WorkerLimit;
   defaults: Assignment;
   /** What a merge session's orchestrator runs on; unset or with no model, the one new sessions start with. */
@@ -383,6 +383,8 @@ export interface Settings {
   desktopNotifications: boolean;
   /** Whether paired browser panels come back by themselves, in their new version, after an update; on unless turned off. */
   updateExtension: boolean;
+  /** Whether Orbit, the iPhone remote, may use the sessions; off unless turned on. */
+  orbit?: boolean;
 }
 
 /** What tells a signed-in account apart across quota reads. */
