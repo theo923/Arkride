@@ -1,0 +1,55 @@
+.workspace-hub {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+.workspace-hub section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.workspace-hub .wh-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.workspace-hub input:not([type='checkbox']),
+.workspace-hub .wh-list span {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.workspace-hub .wh-ready {
+  color: var(--ok);
+}
+.workspace-hub pre,
+.workspace-hub code,
+.workspace-hub input[aria-label='Preview command'] {
+  font: 12px/1.6 var(--mono);
+  user-select: text;
+}
+.workspace-hub pre {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  padding: 10px;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  margin: 0;
+  border-radius: 6px;
+}
+.workspace-hub .wh-list {
+  max-height: 220px;
+  overflow: auto;
+}
+.workspace-hub .wh-list .wh-row {
+  padding: 7px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.workspace-hub .wh-list label:hover {
+  background: var(--raised);
+}

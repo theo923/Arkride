@@ -3,6 +3,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { routeCommand, takesAttachments } from '../shared/commands.ts';
 import type { AppSnapshot, Assignment, CommandInfo, ImageAttachment, Item, ModelChoice, SessionInfo, SessionSnapshot, UiAnswer, UiRequest } from '../shared/types.ts';
 import type { Handlers } from './main.ts';
+import type { CheckpointInfo } from '../shared/workspaceTools.ts';
 
 // The whole workspace for Orbit's own screens, behind the bridge's `/workspace`, `/session` and `/do`. The first two are
 // asked again and again, so an answer the phone already has is not sent twice. `/do` reaches only the handlers named
@@ -279,7 +280,218 @@ const sessionActions: Record<string, (host: WorkspaceHost, session: SessionInfo,
   workspaceUpdate: (host, { id }) => call(host, 'workspaceUpdate', id),
 };
 
+/** A mission may contain excerpts of logs or prompts. Never send a host diagnostic verbatim. */
+function missionText(value: string) {
+  if (
+    /(?:\b[a-z]:[\\/]|\\\\[^\\]|(?:^|[\s"'(])\/(?:Users|home|var|tmp|private|opt|etc|root|mnt|config|projects|Volumes)\/|-----BEGIN [^\n]*PRIVATE KEY|\b(?:gh[pousr]_|github_pat_|sk-[\w-]{12}|AKIA[A-Z0-9]{16}|Bearer\s+\S+)|(?:password|secret|token|api[-_]?key|authorization|cookie)["']?\s*[:=]\s*\S|:\/\/[^/\s]+:[^/\s]+@)/i.test(
+      value,
+    )
+  )
+    return '[Private text hidden]';
+  return value;
+}
+
+function checkpointInfo({ id, name, at, count }: CheckpointInfo) {
+  return { id, name: missionText(name), at, count };
+}
+
+function count(value: unknown, min: number, max: number) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) throw invalid('number');
+  return value;
+}
+
+function uuid(value: unknown) {
+  if (typeof value !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)) throw invalid('record id');
+  return value;
+}
+
+/** Positional, like the desktop methods, but never an unchecked forwarding path to them. */
+async function mission(host: WorkspaceHost, { method, args }: Input) {
+  if (typeof method !== 'string' || !Array.isArray(args)) throw invalid('mission');
+  const arity = (size: number) => {
+    if (args.length !== size) throw invalid('mission arguments');
+  };
+  const session = () => {
+    const id = text(args[0], 'session');
+    if (!host.workspace().sessions.some(entry => entry.id === id)) throw invalid('session');
+    return id;
+  };
+  switch (method) {
+    case 'boardSearch': {
+      arity(1);
+      const query = text(args[0], 'query', 256).trim();
+      if (!query) throw invalid('query');
+      const { hits, unavailable } = await call(host, method, query);
+      return { hits: hits.map(({ id, source, excerpt }) => ({ id, source: missionText(source), excerpt: missionText(excerpt) })), unavailable };
+    }
+    case 'boardHandoff': {
+      arity(1);
+      const json = text(args[0], 'handoff', 256000);
+      if (Buffer.byteLength(json) > 256000) throw invalid('handoff');
+      const { format, task, context, unfinished, diff } = await call(host, method, json);
+      if ([task, context, ...unfinished, diff].some(value => missionText(value) !== value)) throw invalid('private text in handoff');
+      return { format, task, context, unfinished, diff };
+    }
+    case 'boardGithub':
+    case 'boardCreatePr': {
+      arity(method === 'boardGithub' ? 3 : 6);
+      const repo = text(args[0], 'repository');
+      if (!/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/i.test(repo) || /\/\.{1,2}$/.test(repo)) throw invalid('repository');
+      if (method === 'boardGithub') {
+        const { title, body, state, url, details } = await call(host, method, repo, count(args[1], 1, Number.MAX_SAFE_INTEGER), oneOf(args[2], ['issue', 'pr'], 'kind'));
+        if (!/^https:\/\/github\.com\//i.test(url)) throw invalid('GitHub URL');
+        return { title: missionText(title), body: missionText(body), state, url, details: details.map(missionText) };
+      }
+      const base = text(args[1], 'base', 200),
+        head = text(args[2], 'head', 200);
+      const title = text(args[3], 'title', 256).trim(),
+        body = args[4];
+      if (
+        args[5] !== true ||
+        base === head ||
+        [base, head].some(name => !/^\w[\w./-]*$/.test(name) || /\.\.|\/\.|\/\/|\.lock(?:\/|$)|[./]$/.test(name)) ||
+        !title ||
+        typeof body !== 'string' ||
+        body.length > 16000 ||
+        [title, body].some(value => value.includes('\0') || missionText(value) !== value)
+      )
+        throw invalid('pull request');
+      const url = await call(host, method, repo, base, head, title, body, true);
+      if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/i.test(url)) throw invalid('pull request URL');
+      return url;
+    }
+    case 'missionStart':
+    case 'missionQueue':
+    case 'dispatchSchedule': {
+      arity(method === 'missionStart' ? 3 : 5);
+      const project = projectOf(host, args[0]);
+      const assignment = assignmentOf(args[1]);
+      const prompt = messageOf(args[2], []);
+      if (
+        !assignment.isolated ||
+        assignment.approval !== 'always-ask' ||
+        /^[!/]/.test(prompt) ||
+        prompt.includes('\0') ||
+        [assignment.planner, ...assignment.workers].some(choice => choice.model.includes('\0') || choice.thinking.startsWith('-'))
+      )
+        throw invalid('isolated mission');
+      if (method === 'missionStart') return call(host, method, project, assignment, prompt);
+      if (method === 'dispatchSchedule') return call(host, method, project, assignment, prompt, count(args[3], 0, 2), count(args[4], 1, 525600));
+      if (!Array.isArray(args[3]) || args[3].length > 100) throw invalid('prerequisites');
+      const after = args[3].length ? sessionsOf(host, project, args[3]) : [];
+      return call(host, method, project, assignment, prompt, after, count(args[4], 0, 2));
+    }
+    case 'dispatchStatus': {
+      arity(1);
+      const { cost, unknown, running, paused, concurrency, limit, jobs, schedules, sessions } = await call(host, method, projectOf(host, args[0]));
+      return {
+        cost,
+        unknown,
+        running,
+        paused,
+        concurrency,
+        limit,
+        jobs: jobs.map(({ id, after, schedule, session, status, at, reason, result, priority, prompt }) => ({
+          id,
+          after,
+          schedule,
+          session,
+          status,
+          at,
+          priority,
+          prompt: missionText(prompt),
+          reason: reason && missionText(reason),
+          result: result && missionText(result),
+        })),
+        schedules: schedules.map(({ id, minutes, next, enabled, priority, prompt }) => ({ id, minutes, next, enabled, priority, prompt: missionText(prompt) })),
+        sessions: sessions.map(({ id, title, at, open, busy, completed, result }) => ({
+          id,
+          title: missionText(title),
+          at,
+          busy,
+          completed,
+          result: missionText(result),
+          open: open?.map(({ id, version, deferred, kind, text }) => ({ id, version, deferred, kind, text: missionText(text) })),
+        })),
+      };
+    }
+    case 'dispatchPause':
+      arity(1);
+      return call(host, method, flag(args[0], 'pause'));
+    case 'dispatchConcurrency':
+      arity(1);
+      return call(host, method, count(args[0], 1, 8));
+    case 'dispatchLimit': {
+      arity(2);
+      const limit = args[1];
+      if (limit !== null && (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 0)) throw invalid('limit');
+      return call(host, method, projectOf(host, args[0]), limit);
+    }
+    case 'dispatchCancel':
+      arity(1);
+      return call(host, method, uuid(args[0]));
+    case 'dispatchScheduleAction':
+      arity(2);
+      return call(host, method, uuid(args[0]), oneOf(args[1], ['enable', 'disable', 'remove'], 'schedule action'));
+    case 'checkpointList': {
+      arity(1);
+      const { entries } = await call(host, method, session());
+      return { entries: entries.map(checkpointInfo) };
+    }
+    case 'checkpointSave': {
+      arity(2);
+      const name = text(args[1], 'name', 100).trim();
+      if (!name || name.includes('\0') || missionText(name) !== name) throw invalid('name');
+      return checkpointInfo(await call(host, method, session(), name));
+    }
+    case 'checkpointCompare': {
+      arity(2);
+      const { revision, files } = await call(host, method, session(), uuid(args[1]));
+      return { revision, files: files.map(({ path, action, from, to }) => ({ path: pathOf(path), action, from, to })) };
+    }
+    case 'checkpointRestore': {
+      arity(4);
+      const revision = text(args[2], 'revision');
+      const selection: unknown = args[3];
+      if (!/^[a-f0-9]{64}$/.test(revision) || !Array.isArray(selection) || !selection.length || selection.length > 10000) throw invalid('restore selection');
+      const paths = selection.map(pathOf);
+      if (paths.some(path => /[:\\\0]/.test(path) || path.split('/').some(part => !part || part === '.' || part.toLowerCase() === '.git'))) throw invalid('restore path');
+      return checkpointInfo(await call(host, method, session(), uuid(args[1]), revision, paths));
+    }
+    case 'previewStart':
+    case 'previewStatus':
+    case 'previewStop': {
+      arity(1);
+      // The desktop host supplies the command only after local confirmation.
+      const raw = await host.call(method, [session()]);
+      if (raw === null) return null;
+      if (!isObject(raw) || typeof raw.url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d{4,5}\/$/.test(raw.url)) throw invalid('preview');
+      const port = count(Number(new URL(raw.url).port), 1024, 65535);
+      const running = flag(raw.running, 'running');
+      const state = running ? (raw.state === 'Ready' ? 'Ready' : 'Starting') : raw.state === 'Stopped' ? 'Stopped' : 'Exited';
+      return { port, running, state };
+    }
+    default:
+      throw invalid('mission method');
+  }
+}
+
 const actions: Record<string, (host: WorkspaceHost, input: Input) => Promise<unknown>> = {
+  async mission(host, input) {
+    try {
+      return await mission(host, input);
+    } catch (error) {
+      // Filesystem and CLI errors can contain absolute paths, command lines and provider identities.
+      if (
+        error instanceof Error &&
+        /^(?:Project cost limit reached\. Review the estimate and limit\.|Files changed\. Compare the checkpoint again before restoring\.|Wait until the workspace is idle\.|Stop the preview before using checkpoints\.)$/.test(
+          error.message,
+        )
+      )
+        throw error;
+      throw new Error('Mission request failed. Check the input and Arkride on the computer before retrying.');
+    }
+  },
   async createSession(host, input) {
     const projectId = projectOf(host, input.projectId);
     const assignment = assignmentOf(input.assignment);
@@ -356,6 +568,7 @@ export class OrbitWorkspace {
       }),
     );
     const content = {
+      missions: true,
       projects: projects.map(({ id, name }) => ({ id, name })),
       sessions,
       finalizingProjects,

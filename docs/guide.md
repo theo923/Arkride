@@ -1,5 +1,24 @@
 # Arkride guide
 
+## Missions
+
+Open **Missions** in the title bar. Choose a project and session once, then switch between:
+
+- [Board](board.md) — find sessions across projects, queue tasks, check GitHub and hand work between desktop and NAS.
+- [Review](review.md) — review changes and feedback.
+- [Workspace](workspace.md) — manage checkpoints and previews.
+- [Dispatch](dispatch.md) — manage the queue, schedules and limits.
+- [Teams](teams.md) — choose presets and manage project memory.
+
+### Missions in Chrome and Edge
+
+Enable **Browser extension** in Settings → omp on Arkride desktop and approve the matching profile. Open **Missions** in the side panel. All five views use the desktop’s projects and sessions. Page control is not needed. In a narrow panel, scroll below the Board list for the selected session, queue, GitHub and handoff controls.
+
+- **Board** searches the desktop transcripts. Review the GitHub publication dialog before submitting a PR. **Handoff** can download a reviewed JSON file or import one from the desktop or NAS. These files are plain text.
+- **Review** accepts Before and After image files; use images captured at the same size. File comments, approvals and screenshots belong to this browser profile. **Workspace** can restore desktop files. Preview startup requires a separate confirmation on the desktop; see [Workspace](workspace.md).
+- **Dispatch** operates the same queue, schedules, limits and digest as the desktop. Closing the panel doesn’t stop scheduled work.
+- **Teams** keeps presets, memory and Arena ratings in this profile. Export JSON and paste it into **Import JSON → Load for review** on another client. Check the role instructions before starting a run. Starting a team or an Arena uses the desktop’s configured models and can incur charges.
+
 ## Orchestrator and workers
 
 - **Any provider, chosen per role.** Pick a model and thinking level for the orchestrator and a set of models for the workers, across any providers omp is signed in to. You can also move a single worker to another model, including a stopped one. Each provider’s newest models appear first. Dates come from the [Models.dev](https://models.dev/) snapshot bundled with Arkride, not a live lookup. Prices are omp’s base input and output rates in USD per million tokens. Hover over a price for the per-token rates.

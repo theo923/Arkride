@@ -12,6 +12,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { TERMINAL_COMMANDS, type TerminalCommand } from '../shared/commands.ts';
 import type {
   AdvisorFile,
+  AgentSnapshot,
   AppSnapshot,
   Assignment,
   CommandInfo,
@@ -58,6 +59,12 @@ import { codeChanged, installUpdate, newerBuild, readStamp, rebuild, updateMode 
 import { forLog, OpenWebUI } from './webui.ts';
 import { type Applied, type Workspace, Workspaces } from './workspace.ts';
 import { type ArchivedProject, findArchived } from './archive.ts';
+import { boardTools } from './boardTools.ts';
+import { Dispatch, lastAnswer } from './dispatch.ts';
+import { loadHistory } from './history.ts';
+import type { MissionHost } from './missionHost.ts';
+import { checkpointBusy, cleanupPreviews, workspaceTools } from './workspaceTools.ts';
+import { remotePreview } from '../shared/remotePreview.ts';
 
 // The same bundle runs under Node in the container, where Electron is not installed.
 const web = !process.versions.electron;
@@ -407,6 +414,7 @@ function session(id: string): Session {
 
 /** A copy that cannot be removed stays on disk; that does not undo what the user asked for. False when it did. */
 function removeWorkspace(project: Project, sessionId: string, workspace?: Workspace) {
+  cleanupPreviews(sessionId);
   return workspaces.remove(project, sessionId, workspace).then(
     () => true,
     (error: Error) => {
@@ -442,7 +450,7 @@ async function isolate(projectId: string, sessionId: string, from?: { sessionId:
 
 /** Only idle sessions can be removed. Ask before changing anything. */
 function requireIdle(matches: (entry: { id: string; projectId: string }) => boolean) {
-  if (store.data.sessions.some(entry => matches(entry) && sessions.get(entry.id)?.hasWork)) throw new Error('A session is still working');
+  if (store.data.sessions.some(entry => matches(entry) && (checkpointBusy(entry.id) || sessions.get(entry.id)?.hasWork))) throw new Error('A session is still working');
 }
 
 /** `projects`: where to find the dropped sessions' projects, one of which may have just left the list. */
@@ -453,6 +461,7 @@ async function dropSessions(matches: (entry: { id: string; projectId: string }) 
   changed();
   await Promise.all(
     dropped.map(async record => {
+      cleanupPreviews(record.id);
       await sessions.get(record.id)?.delete();
       // Read now: the copy may have been under construction.
       const { workspace, isolated, projectId } = record;
@@ -485,6 +494,7 @@ const finalizingProjects = new Map<string, Set<string>>();
 
 /** `sessionId`, refused while its files are being merged: its agents must not start on them. */
 function unmerging(sessionId: string) {
+  if (checkpointBusy(sessionId)) throw new Error('A checkpoint is being restored. Try again in a moment.');
   if (merging.has(sessionId)) throw new Error("Arkride is merging this session's files. Try again in a moment.");
   return sessionId;
 }
@@ -715,6 +725,7 @@ async function addSession(
 ) {
   const id = randomUUID();
   const project = projectOf(projectId);
+  if (!isolated && store.data.sessions.some(entry => entry.projectId === projectId && !entry.workspace && checkpointBusy(entry.id))) throw new Error('A project checkpoint is in progress.');
   const workspace = isolated ? await isolate(projectId, id) : undefined;
   let admitted: ReturnType<typeof admit>;
   try {
@@ -842,7 +853,72 @@ async function overlapsWith({ id, projectId, merge: plan }: SessionRecord, files
   return overlaps;
 }
 
+// Searching and reading costs must not open old sessions, start git watchers or reconnect assistants.
+async function historyAgents(record: SessionRecord, file: string) {
+  const history = await loadHistory(file);
+  return history.agents.map(({ meta, transcript }) => ({ meta, items: transcript.items, reports: meta.id === 'main' ? record.reports : undefined }));
+}
+const savedAgents = new WeakMap<SessionRecord, { file: string; agents: AgentSnapshot[] }>();
+const dispatcher = new Dispatch({
+  get folder() {
+    return store.folder;
+  },
+  app: snapshot,
+  busy(id) {
+    return !!sessions.get(id)?.hasWork || finalizing.has(id) || merging.has(id) || checkpointBusy(id);
+  },
+  live: id => sessions.get(id)?.agents,
+  async inspect(id) {
+    const live = sessions.get(id);
+    const record = recordOf(id);
+    const file = record.sessionFile;
+    const agentsNow = live?.agents;
+    if (agentsNow && (live?.hasWork || agentsNow[0]?.items.length || !file)) {
+      savedAgents.delete(record);
+      return agentsNow;
+    }
+    if (!file || !existsSync(file)) return [];
+    const cached = savedAgents.get(record);
+    if (cached?.file === file) return cached.agents;
+    const agents = (await historyAgents(record, file)).map(agent => {
+      const last = agent.meta.id === 'main' && lastAnswer(agent);
+      return { meta: agent.meta, items: last ? [last] : [] };
+    });
+    savedAgents.set(record, { file, agents });
+    return agents;
+  },
+  launch(projectId, assignment, prompt, admit) {
+    const choice = dropWebuiModels(assignment);
+    return addSession(projectId, choice, choice.isolated, [], () => {
+      if (quitting || updating) throw new Error('Arkride is shutting down or updating');
+      admit();
+      return { title: '', prompt };
+    });
+  },
+});
+let dispatchTimer: NodeJS.Timeout | undefined;
+const missionHost: MissionHost = {
+  get folder() {
+    return store.folder;
+  },
+  app: snapshot,
+  snapshot: id => session(id).snapshot(),
+  async history(id) {
+    const record = recordOf(id);
+    const live = sessions.get(id);
+    const agents = live?.agents;
+    const file = record.sessionFile ?? record.forkFrom;
+    if (agents && (live?.hasWork || agents.some(agent => agent.items.length))) return agents.map(agent => ({ ...agent, reports: agent.meta.id === 'main' ? record.reports : undefined }));
+    return file && existsSync(file) ? historyAgents(record, file) : [];
+  },
+  cwd: sessionProject,
+  start: dispatcher.handlers.missionStart,
+};
+
 const handlers = {
+  ...workspaceTools(missionHost),
+  ...boardTools(missionHost),
+  ...dispatcher.handlers,
   snapshot,
   quota: () => (quotaReadAt ? Promise.resolve(quota) : refreshQuota()),
   updateState,
@@ -960,15 +1036,19 @@ const handlers = {
   async archiveProject(id: string) {
     const project = projectOf(id);
     const kept = store.data.sessions.filter(entry => entry.projectId === id);
-    if (finalizingProjects.has(id) || kept.some(entry => finalizing.has(entry.id) || merging.has(entry.id))) {
+    if (finalizingProjects.has(id) || kept.some(entry => finalizing.has(entry.id) || merging.has(entry.id) || checkpointBusy(entry.id))) {
       throw new Error(`${project.name} is being finalized. Archive it once that is done.`);
     }
+    dispatcher.leaveProject(id, false);
     store.data.projects = store.data.projects.filter(entry => entry !== project);
     store.data.sessions = store.data.sessions.filter(entry => entry.projectId !== id);
     store.data.archived.push({ project, sessions: kept });
     // Let go of at once: a restore must start them anew.
     const live = kept.flatMap(({ id }) => sessions.get(id) ?? []);
-    for (const { id } of kept) sessions.delete(id);
+    for (const { id } of kept) {
+      cleanupPreviews(id);
+      sessions.delete(id);
+    }
     changed();
     await Promise.all(live.map(entry => entry.delete()));
   },
@@ -977,6 +1057,7 @@ const handlers = {
     const { projects } = store.data;
     const project = projects.find(entry => entry.id === id);
     requireIdle(entry => entry.projectId === id);
+    if (project) dispatcher.leaveProject(id, true);
     store.data.projects = projects.filter(entry => entry !== project);
     await dropSessions(entry => entry.projectId === id, projects);
     if (project) await workspaces.forget(project).catch((error: Error) => appendLog(store.folder, forLog(`Could not delete the copies of ${project.name}: ${error.message}`)));
@@ -1280,8 +1361,32 @@ const handlers = {
 
 export type Handlers = typeof handlers;
 
+const requestPreview = remotePreview({
+  cwd(id) {
+    const record = recordOf(id);
+    if (record.isolated && !record.workspace) throw new Error('This session has no working copy.');
+    return sessionProject(id);
+  },
+  async confirm(message, detail) {
+    reveal();
+    const answer = await desktop().dialog.showMessageBox(window!, {
+      type: 'warning',
+      message,
+      detail,
+      buttons: ['Cancel', 'Start preview'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    return answer.response === 1;
+  },
+  start: handlers.previewStart,
+});
+
 const browser = new BrowserBridge(
-  (method, args) => {
+  (method, args, profile) => {
+    if (method.startsWith('preview') && (web || !profile?.())) throw new Error('Preview requires an approved desktop browser profile.');
+    if (method === 'previewStart') return requestPreview(args, profile);
     if (web && method === 'snapshot') for (const dialog of pendingDialogs()) push({ type: 'dialog', dialog });
     return dispatch(handlers, method, args);
   },
@@ -1331,7 +1436,10 @@ const orbitHost: OrbitHost = {
       })
       .sort((a, b) => Number(b.needsInput) - Number(a.needsInput) || Number(b.busy) - Number(a.busy) || b.updatedAt - a.updatedAt),
   workspace: snapshot,
-  call: async (method, args) => dispatch(handlers, method, args),
+  call: async (method, args) => {
+    if (method === 'previewStart') return requestPreview(args, () => (!web && store.data.settings.orbit ? 'Orbit' : undefined));
+    return dispatch(handlers, method, args);
+  },
   snapshot: async id => handlers.openSession(id),
   prompt: async (id, text, queue) => handlers.prompt(id, text, [], queue),
   abort: async id => handlers.abort(id),
@@ -1484,6 +1592,13 @@ function createWindow() {
 }
 
 function restoreWorkspaces() {
+  dispatchTimer = setInterval(() => {
+    if (quitting || updating) return;
+    void dispatcher.tick().catch((error: Error) => {
+      clearInterval(dispatchTimer);
+      appendLog(store.folder, forLog(`Dispatch stopped: ${error.message}`));
+    });
+  }, 2000);
   for (const { id, projectId, isolated, workspace } of store.data.sessions) {
     const project = isolated && !workspace && existsSync(workspaces.folderOf(id)) && store.data.projects.find(entry => entry.id === projectId);
     if (project) void removeWorkspace(project, id);
@@ -1499,6 +1614,8 @@ function restoreWorkspaces() {
 }
 
 function flush() {
+  clearInterval(dispatchTimer);
+  cleanupPreviews();
   saver.flush();
   clearInterval(updateTimer);
   clearInterval(quotaTimer);
