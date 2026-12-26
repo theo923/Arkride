@@ -25,6 +25,10 @@
 - **Drop nothing.** Unfinished tasks, saved to-dos and suggested next steps stay in view.
 - **Pick up fast.** Recent work summaries and progress estimates show where things stand.
 
+Open [Missions](docs/guide.md#missions) in the title bar to search transcripts and open items across projects. Select a session to review changes, queue a follow-up or prepare a handoff.
+
+![Missions board showing 20 demo sessions across two projects and an open item in the selected session](docs/screenshot-missions.png)
+
 ## Also included
 
 - **Orchestrator and workers.** Talk to one agent; watch, steer or stop each worker.
