@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
+import { buildSync } from 'esbuild';
 import { defineConfig } from 'vite';
 
 export default defineConfig(({ mode }) => {
@@ -14,7 +16,7 @@ export default defineConfig(({ mode }) => {
         name: 'arkride-extension-files',
         generateBundle() {
           const manifest = readFileSync('src/extension/manifest.json', 'utf8');
-          const background = readFileSync('src/extension/background.js', 'utf8');
+          const background = buildSync({ entryPoints: ['src/extension/background.ts'], bundle: true, write: false, target: 'chrome120', minify: true }).outputFiles[0]!.text;
           // A browser keeps these two until the extension restarts; the panel sees from their name that it must.
           const { version, ...rest } = JSON.parse(manifest);
           const hash = createHash('sha256').update(manifest).update(background).digest('hex').slice(0, 8);
@@ -24,6 +26,11 @@ export default defineConfig(({ mode }) => {
         },
       },
     ],
-    build: { outDir: `../../dist/${target}`, emptyOutDir: true },
+    build: {
+      outDir: `../../dist/${target}`,
+      emptyOutDir: true,
+      // The desktop companion is a second page of the renderer.
+      ...(target === 'renderer' && { rolldownOptions: { input: ['index.html', 'companion.html'].map(page => fileURLToPath(new URL(`src/renderer/${page}`, import.meta.url))) } }),
+    },
   };
 });

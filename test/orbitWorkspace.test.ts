@@ -76,7 +76,6 @@ async function fixture(t: TestContext) {
       progressReportMinutes: 0,
       showProgressBars: true,
       desktopNotifications: true,
-      updateExtension: true,
     },
     hasWebuiKey: false,
     webuiKeyUnreadable: false,

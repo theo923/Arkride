@@ -1,4 +1,6 @@
-import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, X509Certificate } from 'node:crypto';
+import { deviceLogin, importKey, ownerLogin, readiness } from './nasSetup.ts';
+import { nasFiles } from './nasFiles.ts';
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { createServer } from 'node:https';
@@ -56,23 +58,58 @@ const types = new Map(
   }),
 );
 
-export function startWeb(data: string, renderer: string, bridge: BrowserBridge) {
+export function startWeb(data: string, renderer: string, bridge: BrowserBridge, omp: () => string) {
   const assets = new Map(readdirSync(join(renderer, 'assets')).map(name => [name, join(renderer, 'assets', name)]));
-  const password = Buffer.from(`Bearer ${secret(data, 'owner-password')}`);
+  const owner = ownerLogin(data);
+  const root = process.env.ARKRIDE_PROJECTS || '/projects';
+  const cert = readFileSync(join(data, 'server.crt'));
+  const leaf = new X509Certificate(cert);
   const sessions = new Map<string, number>();
-  const server = createServer({ key: readFileSync(join(data, 'server.key')), cert: readFileSync(join(data, 'server.crt')) }, (request, response) => {
+  const server = createServer({ key: readFileSync(join(data, 'server.key')), cert }, async (request, response) => {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    if (request.method === 'POST' && request.url === '/login') {
-      const given = Buffer.from(request.headers.authorization ?? '');
-      if (request.headers.origin !== `https://${request.headers.host}` || given.length !== password.length || !timingSafeEqual(given, password)) return response.writeHead(401).end();
-      const token = randomBytes(32).toString('base64url');
-      for (const [id, expiry] of sessions) if (expiry <= Date.now()) sessions.delete(id);
-      if (sessions.size >= 64) sessions.delete(sessions.keys().next().value!);
-      sessions.set(token, Date.now() + 12 * 60 * 60 * 1000);
-      return response.writeHead(200, { 'Content-Type': 'text/plain' }).end(token);
+    if (request.method === 'GET' && request.url === '/owner') return response.end(JSON.stringify(owner.pending()));
+    if (request.method === 'POST') {
+      if (request.headers.origin !== `https://${request.headers.host}`) return response.writeHead(403).end();
+      try {
+        if (request.url === '/login') {
+          const password = decodeURIComponent(request.headers['x-password']?.toString() ?? '');
+          if (!(await owner.authenticate(password, request.headers['x-setup-code']?.toString()))) return response.writeHead(401).end();
+          const token = randomBytes(32).toString('base64url');
+          for (const [id, expiry] of sessions) if (expiry <= Date.now()) sessions.delete(id);
+          if (sessions.size >= 64) sessions.delete(sessions.keys().next().value!);
+          sessions.set(token, Date.now() + 12 * 60 * 60 * 1000);
+          return response.writeHead(200, { 'Content-Type': 'text/plain' }).end(token);
+        }
+        const token = request.headers.authorization?.match(/^Bearer ([\w-]+)$/)?.[1];
+        if (!token || (sessions.get(token) ?? 0) <= Date.now()) return response.writeHead(401).end();
+        const action = request.url?.slice(1) ?? '';
+        if (action === 'device') return deviceLogin(omp(), response);
+        if (action === 'provider') {
+          await importKey(omp(), String(request.headers['x-provider']), decodeURIComponent(String(request.headers['x-key'] ?? '')));
+          return response.end('{}');
+        }
+        const result =
+          action === 'readiness'
+            ? await readiness(root, omp(), leaf.checkIssued(leaf) && leaf.verify(leaf.publicKey))
+            : await nasFiles(root, action, decodeURIComponent(String(request.headers['x-path'] ?? '')), request, response);
+        if (result) response.end(JSON.stringify(result));
+        return;
+      } catch (error) {
+        if (response.headersSent) return response.destroy();
+        const code = (error as NodeJS.ErrnoException).code;
+        const messages: Record<string, string> = {
+          EACCES: 'Permission denied. Check the share UID and GID.',
+          EPERM: 'Permission denied.',
+          EROFS: 'This share is read-only.',
+          ENOSPC: 'Not enough storage.',
+          EEXIST: 'That name already exists. Nothing was overwritten.',
+          ENOENT: 'File or folder not found. Check the project mount.',
+        };
+        return response.writeHead(400).end(code ? (messages[code] ?? `Operation failed (${code}).`) : (error as Error).message);
+      }
     }
     // Only the public Vite shell is readable before sign-in. Never serve the backend bundle or appdata.
     const file = request.url === '/' ? 'index.html' : (request.url?.slice(1) ?? '');

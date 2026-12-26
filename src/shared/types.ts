@@ -381,10 +381,10 @@ export interface Settings {
   showProgressBars: boolean;
   /** Whether the system's notifications are shown; on unless turned off. */
   desktopNotifications: boolean;
-  /** Whether paired browser panels come back by themselves, in their new version, after an update; on unless turned off. */
-  updateExtension: boolean;
   /** Whether Orbit, the iPhone remote, may use the sessions; off unless turned on. */
   orbit?: boolean;
+  /** Whether the companion floats on the desktop; off unless turned on. */
+  companion?: boolean;
 }
 
 /** What tells a signed-in account apart across quota reads. */

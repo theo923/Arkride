@@ -4,6 +4,7 @@ import { installCommand, type SetupState } from '../shared/types.ts';
 import { WEB, WINDOWS } from './platform.ts';
 import { call, checkSetup, enterApp, useStore } from './store.ts';
 import { WorkerLimit } from './WorkerLimit.tsx';
+import { ProviderSetup, Readiness } from './NasSetup.tsx';
 import { WorkplaceChoice } from './WorkplaceChoice.tsx';
 
 const INSTALL = installCommand(WINDOWS);
@@ -49,6 +50,7 @@ export function Onboarding({ setup }: { setup: Exclude<SetupState, 'ready'> | 'w
               ? 'Arkride runs omp on your server. Every browser signed in here shares its projects and sessions.'
               : 'Arkride runs its agents with omp, a coding agent on your computer. Setup takes three steps, and you can change your choices later in Settings.'}
           </p>
+          {WEB && <Readiness ready={workers} />}
           <div className="onboarding-choice">
             <WorkplaceChoice value={!!settings.defaults.isolated} onChange={isolated => void call('saveSettings', { ...settings, defaults: { ...settings.defaults, isolated } }, '')} />
           </div>
@@ -75,12 +77,7 @@ export function Onboarding({ setup }: { setup: Exclude<SetupState, 'ready'> | 'w
             </Step>
             <Step number={2} title="Connect a model provider" state={install ? 'pending' : workers ? 'done' : 'current'}>
               {WEB ? (
-                <>
-                  <p>Run this in the Unraid terminal, then select Check again. Use an API key or device sign-in.</p>
-                  <div className="row command">
-                    <code>docker exec -it Arkride arkride-login</code>
-                  </div>
-                </>
+                <ProviderSetup />
               ) : (
                 <>
                   <p>Sign in to a provider in the window that opens, then close it.</p>

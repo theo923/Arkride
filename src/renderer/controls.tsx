@@ -6,7 +6,7 @@ import { Icon } from './Icon.tsx';
 import { Menu } from './Menu.tsx';
 import { commandIcon } from './commandIcons.ts';
 import { outgoing, readText } from './attachments.ts';
-import { TabButton, TabChips, TabRows, useAttachedTabs } from './BrowserTabs.tsx';
+import { desktopTabs, TabButton, TabChips, TabRows, useAttachedTabs } from './BrowserTabs.tsx';
 import { beginSend, type DraftFile, editDraft, endSend, readDraft, subscribeDrafts } from './drafts.ts';
 import { step } from './recall.ts';
 import { openSettings } from './Settings.tsx';
@@ -115,7 +115,7 @@ export function Composer(props: ComposerProps) {
   const menu = useRef<HTMLDivElement>(null);
   const id = useId().replace(/[^\w-]/g, '');
   const { pathFor, screenshot } = window.arkride;
-  const browser = usesTabs ? window.arkride.browser : undefined;
+  const browser = usesTabs ? (window.arkride.browser ?? desktopTabs) : undefined;
   const attached = useAttachedTabs(browser, tabs);
   const anyFile = webui || !!pathFor;
   const skills = commands?.filter(command => command.source === 'skill') ?? [];
@@ -461,7 +461,7 @@ export function Composer(props: ComposerProps) {
                 Take a screenshot
               </button>
             )}
-            {browser && <TabRows browser={browser} draftKey={draftKey} attached={attached} />}
+            {browser && <TabRows browser={browser} draftKey={draftKey} pinned={tabs} />}
             {skills.length > 0 && (
               <div role="group" aria-label="Skills">
                 <div className="command-group" role="presentation">

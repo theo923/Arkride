@@ -413,6 +413,19 @@ export class Session {
     return this.#main.meta.model;
   }
 
+  /** The agents as they are now; unlike `snapshot` this reads nothing from disk. */
+  get agents() {
+    return [...this.#agents.values()].map(({ meta, transcript }) => ({ meta, items: transcript.items }));
+  }
+
+  get todos() {
+    return this.#state.todos;
+  }
+
+  get requests() {
+    return this.#state.requests;
+  }
+
   get needsInput() {
     return this.#state.requests.length > 0 || [...this.#agents.values()].some(({ meta }) => meta.kind === 'webui' && meta.status === 'waiting');
   }

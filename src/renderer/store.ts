@@ -51,7 +51,7 @@ interface State {
   unread: string[];
   /** Projects whose sessions the sidebar keeps out of sight; kept in localStorage. */
   folded: string[];
-  /** The side panel attaches the tab the user is looking at to each message; kept in localStorage. */
+  /** The desktop opts in to following the selected browser's current tab. */
   followTab: boolean;
   /** The wide window's sidebar is put away; kept in localStorage. */
   sidebarHidden: boolean;
@@ -97,7 +97,7 @@ let state: State = {
   unread: JSON.parse(localStorage.getItem('unread') ?? '[]') as string[],
   folded: JSON.parse(localStorage.getItem('folded') ?? '[]') as string[],
   sidebarHidden: localStorage.getItem('sidebarHidden') === 'true',
-  followTab: localStorage.getItem('followTab') !== 'false',
+  followTab: (localStorage.getItem('followTab') ?? String(window.location?.protocol === 'chrome-extension:')) === 'true',
   models: null,
   modelsError: '',
   webui: null,
@@ -477,6 +477,18 @@ export async function loadCommands(projectId: string) {
   } finally {
     loadingCommands.delete(projectId);
   }
+}
+
+/** Resync after a worker reconnect without adding listeners again or discarding drafts. */
+export async function refreshWorkspace() {
+  const app = await call('snapshot');
+  if (state.app) dropGoneDrafts(state.app, app);
+  trackUnread(app);
+  const sessionId = state.sessionId;
+  const open = app.sessions.find(entry => entry.id === sessionId);
+  set({ app, ...(!open && { sessionId: null, session: null, ...leaveReview(null) }) });
+  if (open) await openSession(open.id, false, false);
+  void checkSetup(false);
 }
 
 export async function start() {

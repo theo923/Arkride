@@ -6,11 +6,30 @@ declare namespace chrome {
   }
 
   export namespace runtime {
+    interface Port {
+      name: string;
+      postMessage(message: unknown): void;
+      disconnect(): void;
+      onMessage: Event<(message: string) => void>;
+      onDisconnect: Event<() => void>;
+    }
+    function connect(options: { name: string }): Port;
+    function sendNativeMessage(host: string, message: object): Promise<import('../shared/browser.ts').Endpoint>;
+    const onConnect: Event<(port: Port) => void>;
+    const onStartup: Event<() => void>;
+    const onInstalled: Event<() => void>;
     function openOptionsPage(): Promise<void>;
     function getManifest(): { version_name?: string };
     function reload(): void;
   }
 
+  export namespace sidePanel {
+    function setPanelBehavior(options: { openPanelOnActionClick: boolean }): Promise<void>;
+  }
+  export namespace alarms {
+    function create(name: string, options: { periodInMinutes: number }): Promise<void>;
+    const onAlarm: Event<() => void>;
+  }
   export namespace storage {
     interface Area {
       get(key: string): Promise<Record<string, unknown>>;
@@ -34,7 +53,7 @@ declare namespace chrome {
     }
     function get(tabId: number): Promise<Tab>;
     function getCurrent(): Promise<Tab | undefined>;
-    function query(query: { active?: boolean; currentWindow?: boolean; windowType?: 'normal' }): Promise<Tab[]>;
+    function query(query: { active?: boolean; lastFocusedWindow?: boolean; windowType?: 'normal' }): Promise<Tab[]>;
     function create(options: { url: string; active: boolean }): Promise<Tab>;
     function update(tabId: number, options: { url?: string; active?: boolean }): Promise<Tab | undefined>;
     function goBack(tabId: number): Promise<void>;
@@ -47,6 +66,7 @@ declare namespace chrome {
   }
 
   export namespace windows {
+    const onFocusChanged: Event<() => void>;
     function update(windowId: number, options: { focused: boolean }): Promise<unknown>;
   }
 

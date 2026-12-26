@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { nasFiles } from '../src/main/nasFiles.ts';
+import { ownerLogin } from '../src/main/nasSetup.ts';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +29,63 @@ test('the NAS picker accepts nested folders but not files, traversal or links ou
   assert.equal(await projectFolder(root, 'team/site'), site);
   assert.equal(await projectFolder(root, site), site);
   for (const name of ['', '..', 'notes', 'outside', folder, 'missing']) await assert.rejects(projectFolder(root, name));
+});
+
+test('a private code claims the NAS once, including across restarts', async t => {
+  const data = temporary(t);
+  const owner = ownerLogin(data);
+  const code = readFileSync(join(data, 'setup-code'), 'utf8').trim();
+  const password = 'my example passphrase';
+  assert.equal(await owner.authenticate(password, 'wrong'), false);
+  assert.equal(await owner.authenticate('short', code), false);
+  assert.deepEqual(await Promise.all([owner.authenticate(password, code), owner.authenticate('other password here', code)]), [true, false]);
+  assert.equal(existsSync(join(data, 'setup-code')), false);
+  const restarted = ownerLogin(data);
+  assert.equal(restarted.pending(), false);
+  assert.equal(await restarted.authenticate(password, code), false);
+  assert.equal(await restarted.authenticate('wrong'), false);
+  assert.equal(await restarted.authenticate(password), true);
+  const old = temporary(t);
+  writeFileSync(join(old, 'owner-password'), password + '\n');
+  assert.equal(await ownerLogin(old).authenticate(password), true);
+  assert.equal(existsSync(join(old, 'setup-code')), false);
+});
+
+test('folder transfers preserve files and reject collisions, external links and unsafe clones', async t => {
+  const folder = temporary(t),
+    root = join(folder, 'projects');
+  mkdirSync(root);
+  symlinkSync(folder, join(root, 'escape'), 'junction');
+  const server = createServer(async (req, res) => {
+    try {
+      const result = await nasFiles(root, req.url!.slice(1), String(req.headers.path), req, res);
+      if (result) res.end(JSON.stringify(result));
+    } catch {
+      res.writeHead(400).end();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.close();
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const post = (action: string, path: string, body?: string) => fetch(`http://127.0.0.1:${address.port}/${action}`, { method: 'POST', headers: { path, 'x-repository': 'file:///outside' }, body });
+  assert.equal((await post('mkdir', 'team')).status, 200);
+  const path = 'team/site/code.ts';
+  assert.equal((await post('upload', path, 'original')).status, 200);
+  assert.equal((await post('upload', path, 'replacement')).status, 400);
+  for (const action of ['preview', 'file']) assert.equal(await (await post(action, path)).text(), 'original');
+  const list = await (await post('list', '')).json();
+  assert.deepEqual(list.entries, [{ name: 'team', folder: true }]);
+  assert.ok(list.available >= 0);
+  for (const bad of ['../outside', 'escape/outside', '/absolute', 'team/../outside', 'team\\\\outside']) {
+    for (const action of ['list', 'upload', 'file', 'mkdir']) assert.equal((await post(action, bad)).status, 400);
+  }
+  assert.equal(existsSync(join(folder, 'outside')), false);
+  assert.equal((await post('clone', 'repo')).status, 400);
+  assert.equal(existsSync(join(root, 'repo')), false);
 });
 
 test('the NAS can reopen a saved assistant key across restarts but not with a different data key', async t => {

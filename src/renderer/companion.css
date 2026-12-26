@@ -1,0 +1,680 @@
+:root {
+  --panel: #111010;
+  --raised: #27190f;
+  --line: #322a24;
+  --fg: #f3efeb;
+  --muted: #a89f97;
+  --accent: #ff7a1a;
+  --ok: #69bd8b;
+  --warn: #f7d84a;
+  --bad: #ff6078;
+  --settle: cubic-bezier(0.2, 0, 0, 1);
+}
+
+html,
+body {
+  margin: 0;
+  background: transparent;
+  font-family: -apple-system, 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft JhengHei UI', system-ui, sans-serif;
+  user-select: none;
+}
+
+button {
+  font: inherit;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.companion {
+  position: relative;
+  width: 260px;
+  height: 260px;
+  overflow: hidden;
+}
+
+/* --- Bubble --- */
+
+.bubble {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 152px;
+  display: grid;
+  gap: 3px;
+  padding: 8px 11px 9px;
+  text-align: left;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  opacity: 0;
+  transform: translateY(8px) scale(0.94);
+  transform-origin: 50% 100%;
+  visibility: hidden;
+  transition:
+    opacity 0.18s ease-in,
+    transform 0.18s ease-in,
+    visibility 0s 0.18s;
+}
+
+.bubble[hidden] {
+  display: none;
+}
+
+.bubble.on {
+  opacity: 1;
+  transform: none;
+  visibility: visible;
+  transition:
+    opacity 0.26s var(--settle),
+    transform 0.26s var(--settle);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+[data-mood='waiting'] .dot {
+  background: var(--warn);
+}
+
+[data-mood='completed'] .dot {
+  background: var(--ok);
+}
+
+[data-mood='failed'] .dot {
+  background: var(--bad);
+}
+
+.title,
+.detail {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.title {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.detail {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.others {
+  flex: none;
+  padding: 0 6px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--accent);
+  background: var(--raised);
+  border-radius: 8px;
+}
+
+.bar {
+  display: block;
+  height: 3px;
+  margin-top: 3px;
+  overflow: hidden;
+  background: var(--line);
+  border-radius: 2px;
+}
+
+.bar span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transform-origin: left;
+  transition: transform 0.4s var(--settle);
+}
+
+.bar.unknown span {
+  width: 35%;
+  animation: slide 1.6s ease-in-out infinite;
+}
+
+@keyframes slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(290%);
+  }
+}
+
+/* --- Session list and detail --- */
+
+.percent {
+  color: var(--accent);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sessions {
+  position: absolute;
+  inset: 4px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  animation: expand 200ms var(--settle);
+  transform-origin: 50% 25%;
+}
+
+@keyframes expand {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+}
+
+.sessions header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px 4px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.sessions button {
+  color: var(--accent);
+  background: transparent;
+  padding: 6px;
+}
+
+.sessions button:hover {
+  background: var(--raised);
+}
+
+.sessions button:focus-visible {
+  outline-offset: -2px;
+}
+
+.session-scroll {
+  flex: 1;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--muted) transparent;
+}
+
+.sessions .session-row {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  padding: 9px 12px;
+  text-align: left;
+  color: inherit;
+  border-bottom: 1px solid var(--line);
+}
+
+.worker {
+  color: var(--muted);
+  font-size: 11px;
+  padding-left: 8px;
+  border-left: 2px solid var(--line);
+}
+
+.session-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin-top: 2px;
+  color: var(--warn);
+  font-size: 11px;
+}
+
+.session-links span:last-child {
+  margin-left: auto;
+  color: var(--accent);
+}
+
+.session-details {
+  padding: 10px 12px;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.session-details .title,
+.session-details .detail {
+  white-space: pre-wrap;
+}
+
+.session-details h3 {
+  margin: 10px 0 2px;
+  color: var(--warn);
+  font-size: 12px;
+}
+
+.session-details ul {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.sessions .open-session {
+  border-top: 1px solid var(--line);
+  padding: 9px;
+  font-weight: 600;
+}
+
+/* --- Button over the creature --- */
+
+.creature {
+  position: absolute;
+  left: 90px;
+  top: 164px;
+  width: 80px;
+  height: 84px;
+  border-radius: 50%;
+  background: transparent;
+  cursor: grab;
+  touch-action: none;
+}
+
+.creature:active {
+  cursor: grabbing;
+}
+
+/* --- Creature --- */
+
+.stage {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 260px;
+  height: 150px;
+  overflow: visible;
+  pointer-events: none;
+}
+
+/* Parts carry no transform of their own: that belongs to the variant playing. */
+.stage [data-part] {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.stage [data-part='body'] {
+  transform-box: view-box;
+  transform-origin: 130px 138px;
+}
+
+.stage [data-part='antenna'] {
+  transform-box: view-box;
+  transform-origin: 130px 60px;
+}
+
+.stage [data-part='ring'] {
+  transform-box: view-box;
+  transform-origin: 130px 100px;
+}
+
+.stage [data-part='swarm'] {
+  transform-box: view-box;
+  transform-origin: 130px 86px;
+}
+
+.stage [data-part='flame'] {
+  transform-origin: top;
+}
+
+.stage [data-part='leaf'],
+.stage [data-part='l1'],
+.stage [data-part='l2'] {
+  transform-origin: left;
+}
+
+.pose {
+  transform-box: view-box;
+  transform-origin: 130px 138px;
+  transition: transform 0.4s var(--settle);
+}
+
+[data-scene='thinking'] .pose {
+  transform: rotate(-5deg);
+}
+
+[data-scene='command'] .pose {
+  transform: rotate(6deg);
+}
+
+[data-scene='failed'] .pose {
+  transform: translateY(4px) scale(1.04, 0.95);
+}
+
+.prop {
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 0.2s ease-in,
+    visibility 0s 0.2s;
+}
+
+.prop.on {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 0.3s var(--settle);
+}
+
+.hidden {
+  opacity: 0;
+}
+
+.eyes-happy,
+.eyes-sad {
+  opacity: 0;
+}
+
+[data-scene='completed'] .eyes-happy,
+[data-scene='failed'] .eyes-sad {
+  opacity: 1;
+}
+
+[data-scene='completed'] .eyes-open,
+[data-scene='failed'] .eyes-open {
+  display: none;
+}
+
+.shadow {
+  fill: #000;
+  opacity: 0.3;
+}
+
+.shell {
+  fill: #1a1512;
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.solid {
+  fill: #221b16;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.face {
+  fill: #050505;
+  stroke: #4a3b30;
+}
+
+.ring,
+.stroke,
+.shine,
+.speed,
+.spark,
+.tool,
+.print,
+.meridian,
+.line,
+.drop,
+.bang,
+.trophy {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ring {
+  stroke-width: 3;
+}
+
+.shine {
+  stroke: #fff;
+  opacity: 0.35;
+}
+
+.print,
+.meridian {
+  stroke: #9a6b48;
+  stroke-width: 1.5;
+}
+
+.line {
+  stroke: var(--fg);
+  stroke-width: 2;
+}
+
+.tool {
+  stroke: #d8cfc7;
+  stroke-width: 4;
+}
+
+.spark,
+.bang {
+  stroke: var(--warn);
+}
+
+.bang {
+  stroke-width: 5;
+}
+
+.speed {
+  opacity: 0.6;
+}
+
+.drop {
+  stroke: #3db8ff;
+}
+
+.eye,
+.bulb,
+.mouth,
+.flame,
+.idea,
+.key,
+.ball,
+.z,
+.dream {
+  fill: var(--accent);
+}
+
+.bulb {
+  stroke: #ffc08a;
+  stroke-width: 1.5;
+}
+
+.z {
+  fill: #ffb477;
+  font-weight: 700;
+}
+
+.hidden .z,
+text.hidden {
+  opacity: 0;
+}
+
+.ball,
+.flame {
+  stroke: #ffc08a;
+  stroke-width: 1.5;
+}
+
+.aura {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  opacity: 0;
+}
+
+.paper {
+  fill: var(--fg);
+  stroke: #6d5a4c;
+  stroke-width: 1.2;
+}
+
+.lens {
+  fill: rgb(255 122 26 / 14%);
+  stroke: #d8cfc7;
+  stroke-width: 3.5;
+}
+
+.badge {
+  fill: var(--warn);
+  stroke: #1a1512;
+  stroke-width: 2;
+}
+
+.badge-mark {
+  stroke: #1a1512;
+  stroke-width: 4;
+  stroke-linecap: round;
+}
+
+.trophy {
+  fill: #5a3a0a;
+  stroke: var(--warn);
+}
+
+.confetti {
+  fill: var(--accent);
+  opacity: 0;
+}
+
+.confetti.c1 {
+  fill: var(--warn);
+}
+
+.confetti.c2 {
+  fill: var(--ok);
+}
+
+.confetti.c3 {
+  fill: var(--fg);
+}
+
+.puff {
+  fill: #6f6862;
+  stroke: #a89f97;
+  stroke-width: 1.5;
+}
+
+[data-scene='failed'] :is(.shell, .solid) {
+  stroke: var(--bad);
+}
+
+[data-scene='failed'] :is(.eye, .stroke, .ring, .bulb) {
+  stroke: var(--bad);
+}
+
+[data-scene='failed'] .bulb {
+  fill: var(--bad);
+}
+
+.mate-gold {
+  --accent: var(--warn);
+}
+
+.mate-mint {
+  --accent: var(--ok);
+}
+
+.mate-gold .stroke,
+.mate-mint .stroke {
+  stroke-width: 1.7;
+}
+
+/* Workers circle whatever the creature is doing, larger in front. */
+.drone {
+  transform: translate(var(--x), var(--y));
+  animation: orbit 7s linear infinite;
+}
+
+@keyframes orbit {
+  0%,
+  100% {
+    transform: translate(82px, 0) scale(1);
+  }
+  12.5% {
+    transform: translate(58px, 25px) scale(1.12);
+  }
+  25% {
+    transform: translate(0, 36px) scale(1.18);
+  }
+  37.5% {
+    transform: translate(-58px, 25px) scale(1.12);
+  }
+  50% {
+    transform: translate(-82px, 0) scale(1);
+  }
+  62.5% {
+    transform: translate(-58px, -25px) scale(0.85);
+  }
+  75% {
+    transform: translate(0, -36px) scale(0.78);
+  }
+  87.5% {
+    transform: translate(58px, -25px) scale(0.85);
+  }
+}
+
+/* --- Gallery (plain browser) --- */
+
+.gallery {
+  display: grid;
+  grid-template-columns: repeat(6, 260px);
+  gap: 6px;
+  padding: 6px;
+  background: #3a3a3e;
+}
+
+.gallery figure {
+  position: relative;
+  margin: 0;
+  height: 176px;
+  background: #56565c;
+  border-radius: 8px;
+}
+
+.gallery .stage {
+  bottom: 20px;
+}
+
+.gallery figcaption {
+  position: absolute;
+  bottom: 3px;
+  width: 100%;
+  text-align: center;
+  font-size: 12px;
+  color: #fff;
+}
+
+/* --- Reduced motion: still poses that differ by state. The player does not start either. --- */
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .confetti {
+    opacity: 1;
+  }
+}

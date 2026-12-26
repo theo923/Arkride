@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { on, once } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import type { BrowserAccess, Endpoint } from '../src/shared/browser.ts';
 import { test, type TestContext } from 'node:test';
 import { setImmediate as settled } from 'node:timers/promises';
 import { WebSocket } from 'ws';
@@ -27,8 +29,7 @@ function fixture(t: TestContext) {
   return { bridge, calls, connections: () => connections };
 }
 
-async function open(code: string, path = '/arkride', headers: Record<string, string> = { origin }) {
-  const [port] = code.split(':');
+async function open({ port }: Endpoint, path = '/arkride', headers: Record<string, string> = { origin }) {
   const socket = new WebSocket(`ws://127.0.0.1:${port}${path}`, { headers });
   await once(socket, 'open');
   return socket;
@@ -45,15 +46,27 @@ async function reply(socket: WebSocket, message: object) {
   return received;
 }
 
-async function join(code: string, token = code.split(':')[1]!) {
-  const socket = await open(code);
-  const { ready, resume } = await reply(socket, { token });
-  assert.equal(ready, true);
-  assert.match(resume, /^[A-Za-z0-9_-]{43}$/);
-  return { socket, resume: resume as string };
+async function discover(endpoint: Endpoint) {
+  const socket = await open(endpoint);
+  assert.deepEqual(await reply(socket, { token: endpoint.token }), { proof: endpoint.proof });
+  return socket;
 }
 
-const connect = async (code: string) => (await join(code)).socket;
+async function join(endpoint: Endpoint, secret: string) {
+  const socket = await discover(endpoint);
+  assert.deepEqual(await reply(socket, { secret, browser: 'Chrome' }), { ready: true });
+  return socket;
+}
+
+async function approve(bridge: BrowserBridge, endpoint: Endpoint, secret = randomUUID()) {
+  const socket = await discover(endpoint);
+  const closed = once(socket, 'close');
+  socket.send(JSON.stringify({ secret, browser: 'Chrome' }));
+  assert.equal((await closed)[0], 1008);
+  const { id } = bridge.status().requests[0]!;
+  bridge.manage('approve', id);
+  return { socket: await join(endpoint, secret), id, secret };
+}
 
 async function leave(bridge: BrowserBridge, socket: WebSocket) {
   const left = bridge.connected - 1;
@@ -61,7 +74,7 @@ async function leave(bridge: BrowserBridge, socket: WebSocket) {
   while (bridge.connected > left) await settled();
 }
 
-async function denied(code: string, message: object) {
+async function denied(code: Endpoint, message: object) {
   const socket = await open(code);
   const closed = once(socket, 'close');
   socket.send(JSON.stringify(message));
@@ -69,41 +82,48 @@ async function denied(code: string, message: object) {
   assert.equal(reason, 1008);
 }
 
-test('only the exact extension, loopback host and path can start pairing', async t => {
+test('only the exact extension, loopback host and path can start discovery', async t => {
   const { bridge } = fixture(t);
-  const code = (await bridge.pair()).code!;
-  await assert.rejects(open(code, '/arkride', {}));
-  await assert.rejects(open(code, '/arkride', { origin: `${origin}.example` }));
-  await assert.rejects(open(code, '/arkride', { origin, host: 'localhost' }));
-  await assert.rejects(open(code, '/arkride?extra'));
-  await connect(code);
+  const endpoint = await bridge.start({ profiles: [] });
+  await assert.rejects(open(endpoint, '/arkride', {}));
+  await assert.rejects(open(endpoint, '/arkride', { origin: `${origin}.example` }));
+  await assert.rejects(open(endpoint, '/arkride', { origin, host: 'localhost' }));
+  await assert.rejects(open(endpoint, '/arkride?extra'));
+  await approve(bridge, endpoint);
 });
 
-test('no calls or pushes until authenticated; replacing and consuming codes prevents reuse', async t => {
+test('discovery alone cannot call or subscribe; approval requests expire', async t => {
   const { bridge, calls, connections } = fixture(t);
-  const old = (await bridge.pair()).code!;
-  const code = (await bridge.pair()).code!;
-  assert.match(code, /^\d+:[A-Za-z0-9_-]{43}$/);
-  await denied(code, { token: old.split(':')[1] });
-  await denied(code, { method: 'record', args: ['before'], id: 1 });
-  assert.deepEqual(calls, []);
+  const endpoint = await bridge.start({ profiles: [] });
+  await denied(endpoint, { token: 'a'.repeat(43) });
+  await denied(endpoint, { method: 'record', args: ['before'], id: 1 });
+  const pending = await discover(endpoint);
+  bridge.push({ type: 'recheck' });
+  const closed = once(pending, 'close');
+  pending.send(JSON.stringify({ secret: randomUUID(), browser: 'Chrome' }));
+  assert.equal((await closed)[0], 1008);
   assert.equal(connections(), 0);
-  const socket = await connect(code);
-  assert.deepEqual(bridge.status(), { connected: 1 });
-  await denied(code, { token: code.split(':')[1] });
-  const another = (await bridge.pair()).code!;
-  const second = await open(another);
+  assert.deepEqual(calls, []);
+  const { id } = bridge.status().requests[0]!;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.mock.timers.tick(90000);
+  assert.throws(() => bridge.manage('approve', id), /expired/);
+  assert.deepEqual(bridge.status().requests, []);
+  t.mock.timers.reset();
+  const { socket } = await approve(bridge, endpoint);
+  bridge.push({ type: 'recheck' });
+  assert.deepEqual(await reply(socket, { id: 1, method: 'count', args: [] }), { id: 1, result: 0 });
+  socket.send(JSON.stringify({ subscribed: true }));
+  await reply(socket, { id: 2, method: 'count', args: [] });
   const pushed = next(socket);
   bridge.push({ type: 'recheck' });
-  assert.equal((await reply(second, { token: another.split(':')[1] })).ready, true);
   assert.deepEqual(await pushed, { push: { type: 'recheck' } });
-  assert.equal(connections(), 2);
-  assert.equal(bridge.connected, 2);
+  assert.equal(connections(), 1);
 });
 
 test('calls preserve ids, void, results and errors; management and inherited methods stay private', async t => {
   const { bridge, calls } = fixture(t);
-  const socket = await connect((await bridge.pair()).code!);
+  const { socket } = await approve(bridge, await bridge.start({ profiles: [] }));
   assert.deepEqual(await reply(socket, { id: 1, method: 'record', args: ['hello'] }), { id: 1 });
   assert.deepEqual(calls, ['hello']);
   assert.deepEqual(await reply(socket, { id: 2, method: 'count', args: [] }), { id: 2, result: 1 });
@@ -123,7 +143,7 @@ test('excess concurrent calls fail individually and the tab can keep working', {
     () => {},
   );
   t.after(() => bridge.stop());
-  const socket = await connect((await bridge.pair()).code!);
+  const { socket } = await approve(bridge, await bridge.start({ profiles: [] }));
   for (let id = 1; id <= 64; id++) socket.send(JSON.stringify({ id, method: 'hold', args: [] }));
   const rejected = await reply(socket, { id: 65, method: 'read', args: [] });
   assert.equal(rejected.id, 65);
@@ -143,92 +163,64 @@ test('excess concurrent calls fail individually and the tab can keep working', {
   assert.deepEqual(await reply(socket, { id: 66, method: 'read', args: [] }), { id: 66, result: 'available' });
 });
 
-test('stop disconnects active and pending tabs, invalidates codes and releases the port', async t => {
+test('restart rotates discovery credentials, remembers only approved hashes and respects revocation', async t => {
   const { bridge } = fixture(t);
-  const { socket: first, resume } = await join((await bridge.pair()).code!);
-  const code = (await bridge.pair()).code!;
-  const pending = await open(code);
-  const closed = Promise.all([once(first, 'close'), once(pending, 'close')]);
+  const saved: BrowserAccess = { profiles: [] };
+  const endpoint = await bridge.start(saved);
+  const { socket, secret, id } = await approve(bridge, endpoint);
+  assert.ok(!JSON.stringify(saved).includes(secret));
+  const pending = await open(endpoint);
+  const closed = Promise.all([once(socket, 'close'), once(pending, 'close')]);
   bridge.stop();
   await closed;
-  assert.deepEqual(bridge.status(), { connected: 0 });
-  await assert.rejects(open(code), { code: 'ECONNREFUSED' });
-  const fresh = (await bridge.pair()).code!;
-  await denied(fresh, { token: resume });
-  await connect(fresh);
+  await assert.rejects(open(endpoint), { code: 'ECONNREFUSED' });
+  const updated = fixture(t).bridge;
+  const fresh = await updated.start(structuredClone(saved));
+  await denied(fresh, { token: endpoint.token });
+  const again = await join(fresh, secret);
+  await leave(updated, again);
+  const resumed = await join(fresh, secret);
+  const revoked = once(resumed, 'close');
+  updated.manage('revoke', id);
+  await revoked;
+  assert.deepEqual(updated.status().profiles, []);
+  const retry = await discover(fresh);
+  const refused = once(retry, 'close');
+  retry.send(JSON.stringify({ secret, browser: 'Chrome' }));
+  assert.equal((await refused)[0], 1008);
+  assert.equal(updated.connected, 0);
 });
 
-test('a paired panel reconnects with its resume token, also after every panel closed and a code expired', async t => {
-  const { bridge } = fixture(t);
-  const code = (await bridge.pair()).code!;
-  const { socket, resume } = await join(code);
-  assert.notEqual(resume, code.split(':')[1]);
-  await leave(bridge, socket);
-  await denied(code, { token: 'A'.repeat(43) });
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
-  await bridge.pair();
-  t.mock.timers.tick(120000);
-  t.mock.timers.reset();
-  assert.deepEqual(bridge.status(), { connected: 0 });
-  for (let round = 0; round < 2; round++) {
-    const again = await join(code, resume);
-    assert.equal(again.resume, resume);
-    await leave(bridge, again.socket);
-  }
-});
-
-test('an update keeps the pairing: panels are told, and the next build takes their tokens on the same port', async t => {
-  const { bridge } = fixture(t);
-  assert.equal(bridge.handOver(), undefined);
-  const code = (await bridge.pair()).code!;
-  const { socket, resume } = await join(code);
-  const told = next(socket);
-  const handover = bridge.handOver()!;
-  assert.deepEqual(await told, { updating: true });
-  assert.ok(!JSON.stringify(handover).includes(resume));
-
-  // The old build still holds the port.
-  const { bridge: updated } = fixture(t);
-  await assert.rejects(updated.restore(handover), { code: 'EADDRINUSE' });
-  bridge.stop();
-  await updated.restore({ ...handover, expiresAt: Date.now() - 1 });
-  await assert.rejects(open(code), { code: 'ECONNREFUSED' });
-  await updated.restore(handover);
-  await denied(code, { token: handover.resume[0] });
-  await denied(code, { token: code.split(':')[1] });
-  assert.equal((await join(code, resume)).resume, resume);
-  updated.stop();
-  assert.equal(updated.handOver(), undefined);
-});
-
-test('only the eight newest resume tokens are kept', async t => {
-  const { bridge } = fixture(t);
-  const tokens: string[] = [];
-  let code = '';
-  for (let count = 0; count < 9; count++) {
-    code = (await bridge.pair()).code!;
-    const { socket, resume } = await join(code);
-    tokens.push(resume);
-    await leave(bridge, socket);
-  }
-  await denied(code, { token: tokens[0] });
-  await join(code, tokens[1]);
-});
-
-test('actions go to the panel used last, and only its own well-formed result counts', async t => {
+test('profile selection survives unrelated calls, attached tabs route to the owner and never fall back', async t => {
   const { bridge } = fixture(t);
   const { signal } = new AbortController();
-  await assert.rejects(bridge.tool({ action: 'list' }, signal), /Open the Arkride side panel/);
-  const first = await connect((await bridge.pair()).code!);
-  const second = await connect((await bridge.pair()).code!);
-
+  await assert.rejects(bridge.tool({ action: 'list' }, signal), /select a browser/);
+  const endpoint = await bridge.start({ profiles: [] });
+  const a = await approve(bridge, endpoint);
+  const b = await approve(bridge, endpoint);
+  const first = a.socket,
+    second = b.socket;
+  const tab = { id: 3, current: true, title: 'Other profile', url: 'https://example.org/' };
+  second.send(JSON.stringify({ tabs: [tab], control: true }));
+  await reply(second, { id: 1, method: 'count', args: [] });
+  assert.deepEqual(bridge.state().tabs, []);
+  const listing = bridge.tool({ action: 'list' }, signal);
+  const list = await next(first);
+  first.send(JSON.stringify({ toolResult: { id: list.tool.id, content: [] } }));
+  await listing;
+  bridge.manage('select', b.id);
+  assert.deepEqual(bridge.state().tabs, [tab]);
+  assert.throws(() => bridge.manage('on', a.id), /changed/);
+  const control = next(second);
+  bridge.manage('off', b.id);
+  assert.deepEqual(await control, { control: false });
+  bridge.manage('select', a.id);
   const args = { action: 'read', tabId: 3 } as const;
   const reading = bridge.tool(args, signal);
   const { tool } = await next(second);
   assert.deepEqual(tool.args, args);
   first.send(JSON.stringify({ toolResult: { id: tool.id, content: [{ type: 'text', text: 'forged' }] } }));
   second.send(JSON.stringify({ toolResult: { id: tool.id + 1, content: [] } }));
-  // Answered after the forged result was read. It also makes the first panel the one used last.
   await reply(first, { id: 1, method: 'count', args: [] });
   const content = [
     { type: 'text', text: 'page' },
@@ -242,24 +234,25 @@ test('actions go to the panel used last, and only its own well-formed result cou
     [{ content: [{ type: 'text' }] }, /invalid result/],
   ] as const) {
     const failed = assert.rejects(bridge.tool(args, signal), message);
-    const { tool } = await next(first);
-    first.send(JSON.stringify({ toolResult: { id: tool.id, ...result } }));
+    const { tool } = await next(second);
+    second.send(JSON.stringify({ toolResult: { id: tool.id, ...result } }));
     await failed;
   }
 
-  const closed = assert.rejects(bridge.tool(args, signal), /side panel was closed/);
-  await next(first);
-  first.close();
-  await closed;
-  const moved = assert.rejects(bridge.tool(args, signal), /side panel was closed/);
+  const closed = assert.rejects(bridge.tool(args, signal), /disconnected/);
   await next(second);
+  second.close();
+  await closed;
+  await assert.rejects(bridge.tool(args, signal), /no longer available/);
+  const moved = assert.rejects(bridge.tool({ action: 'list' }, signal), /disconnected/);
+  await next(first);
   bridge.stop();
   await moved;
 });
 
 test('an aborted action and one unanswered for 60 seconds are cancelled in the panel', async t => {
   const { bridge } = fixture(t);
-  const socket = await connect((await bridge.pair()).code!);
+  const { socket } = await approve(bridge, await bridge.start({ profiles: [] }));
   const controller = new AbortController();
   const aborted = assert.rejects(bridge.tool({ action: 'list' }, controller.signal), /cancelled/);
   const first = (await next(socket)).tool;
@@ -278,13 +271,13 @@ test('an aborted action and one unanswered for 60 seconds are cancelled in the p
   assert.deepEqual(await cancel, { toolCancel: second.id });
 });
 
-test('two-minute expiry releases an unused listener without a status request', async t => {
+test('a replacement worker takes over exactly once without losing its connection to the old close event', async t => {
   const { bridge } = fixture(t);
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
-  const { code, expiresAt } = await bridge.pair();
-  assert.equal(expiresAt, 121000);
-  t.mock.timers.tick(120000);
-  t.mock.timers.reset();
-  await assert.rejects(open(code!), { code: 'ECONNREFUSED' });
-  assert.deepEqual(bridge.status(), { connected: 0 });
+  const endpoint = await bridge.start({ profiles: [] });
+  const { socket, secret } = await approve(bridge, endpoint);
+  const closed = once(socket, 'close');
+  const fresh = await join(endpoint, secret);
+  await closed;
+  assert.deepEqual(await reply(fresh, { id: 1, method: 'count', args: [] }), { id: 1, result: 0 });
+  assert.equal(bridge.status().online.length, 1);
 });

@@ -2,6 +2,7 @@
 <Container version="2">
   <Name>Arkride</Name>
   <Repository>ghcr.io/theo923/arkride:latest</Repository>
+  <Registry>https://github.com/theo923/Arkride/pkgs/container/arkride</Registry>
   <Network>bridge</Network>
   <Shell>bash</Shell>
   <Privileged>false</Privileged>
@@ -9,7 +10,7 @@
   <Support>https://github.com/theo923/Arkride/issues</Support>
   <ReadMe>https://github.com/theo923/Arkride#docker-on-unraid</ReadMe>
   <Overview>Run omp on the NAS and open Arkride directly in your browser over HTTPS. Anyone who can sign in can run commands and edit mounted files. Use only on a trusted LAN or VPN.</Overview>
-  <Requires>After startup, read the owner password in the Unraid terminal: docker exec Arkride cat /config/arkride/owner-password</Requires>
+  <Requires>Use a private appdata share. Open WebUI and use the one-time code from Appdata → arkride → setup-code in the Unraid file manager. Existing owners sign in as usual.</Requires>
   <Category>Tools: Productivity:</Category>
   <WebUI>https://[IP]:[PORT:5800]/</WebUI>
   <Icon>https://raw.githubusercontent.com/theo923/Arkride/main/build/icon.png</Icon>
