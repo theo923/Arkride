@@ -24,6 +24,7 @@ import { SidebarResizer } from './SidebarResizer.tsx';
 import { Icon, StatusGlyph } from './Icon.tsx';
 import { Markdown } from './Markdown.tsx';
 import { Menu } from './Menu.tsx';
+import { Missions } from './Missions.tsx';
 import { AdvisorDialog } from './AdvisorDialog.tsx';
 import { askDialog } from './dialogQueue.ts';
 import { Frame, HotkeysDialog, ResumeDialog } from './CommandDialogs.tsx';
@@ -669,7 +670,7 @@ const LAYOUTS = [
   ['workers', 'Workers', 'viewWorkers'],
 ] as const satisfies [Layout, string, string][];
 
-function TitleBar({ project, title, workers, layout, onMenu }: { project?: string; title: string; workers: number; layout: Layout; onMenu?: () => void }) {
+function TitleBar({ project, title, workers, layout, onMenu, onMissions }: { project?: string; title: string; workers: number; layout: Layout; onMenu?: () => void; onMissions: () => void }) {
   const sidebarHidden = useStore(state => state.sidebarHidden);
   const toggleLabel = `${sidebarHidden ? 'Show' : 'Hide'} sidebar (${MAC ? 'Cmd' : 'Ctrl'}+B)`;
   return (
@@ -699,6 +700,9 @@ function TitleBar({ project, title, workers, layout, onMenu }: { project?: strin
           </>
         )}
       </div>
+      <button className="missions-open" aria-haspopup="dialog" onClick={onMissions}>
+        Missions
+      </button>
       {workers > 0 && (
         <div className="segmented" role="group" aria-label="Show">
           {LAYOUTS.filter(([value]) => !onMenu || value !== 'split').map(([value, label, icon]) => (
@@ -1344,6 +1348,7 @@ function Lightbox() {
 }
 
 export function App() {
+  const [missions, setMissions] = useState(false);
   const app = useStore(state => state.app);
   const projectId = useStore(state => state.projectId);
   const sessionId = useStore(state => state.sessionId);
@@ -1405,7 +1410,15 @@ export function App() {
 
   return (
     <div className="app" data-sidebar={!narrow && sidebarHidden ? 'hidden' : undefined}>
-      <TitleBar project={project?.name} title={info?.title || 'New session'} workers={workers} layout={shown} onMenu={narrow ? () => drawer.current?.showModal() : undefined} />
+      <TitleBar
+        project={project?.name}
+        title={info?.title || 'New session'}
+        workers={workers}
+        layout={shown}
+        onMenu={narrow ? () => drawer.current?.showModal() : undefined}
+        onMissions={() => setMissions(true)}
+      />
+      {missions && <Missions app={app} projectId={projectId ?? ''} sessionId={sessionId ?? ''} close={() => setMissions(false)} />}
       {narrow ? (
         <dialog ref={drawer} className="drawer" aria-label="Projects and sessions" onClick={event => event.target === event.currentTarget && event.currentTarget.close()}>
           <Sidebar onLeave={() => drawer.current?.close()} />

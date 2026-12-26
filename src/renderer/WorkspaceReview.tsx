@@ -5,35 +5,14 @@ import { Icon } from './Icon.tsx';
 import { useWorkReview } from './OpenItems.tsx';
 import { errorText, notify, set } from './store.ts';
 
-const MAX_LINES = 2000;
+import { ReviewActions, type Annotate } from './ReviewActions.tsx';
+import { diffLines, type DiffLines } from './reviewModel.ts';
 const MAX_OVERLAPS = 5;
 const AGENT_FIRST = 'The session’s agent resolves them first, then finalizing continues by itself.';
 
-interface DiffLines {
-  lines: string[];
-  /** How many lines past the limit are left out. */
-  hidden: number;
-}
-
-/** The lines of a unified diff's hunks. What precedes each file's first hunk is git's header, never content. */
-function diffLines(text: string): DiffLines {
-  const lines: string[] = [];
-  let inHunk = false;
-  let hidden = 0;
-  for (const line of text.split('\n')) {
-    if (line.startsWith('@@')) inHunk = true;
-    else if (line.startsWith('diff --git ')) inHunk = false;
-    // Every line of a hunk starts with a marker, so an empty one only ends the text.
-    if (!inHunk || !line) continue;
-    if (lines.length < MAX_LINES) lines.push(line);
-    else hidden++;
-  }
-  return { lines, hidden };
-}
-
 type Diff = 'loading' | { error: string } | DiffLines;
 
-function FileRow({ sessionId, file: { path, status, added, removed } }: { sessionId: string; file: WorkspaceFile }) {
+function FileRow({ sessionId, file: { path, status, added, removed }, annotate }: { sessionId: string; file: WorkspaceFile; annotate: Annotate }) {
   const [open, setOpen] = useState(false);
   const [diff, setDiff] = useState<Diff>();
   const id = useId();
@@ -81,9 +60,10 @@ function FileRow({ sessionId, file: { path, status, added, removed } }: { sessio
         ) : (
           <>
             <div className="diff" role="region" aria-label={`Changes in ${path}`} tabIndex={0}>
-              {diff.lines.map((line, index) => (
-                <div key={index} data-change={line[0]}>
-                  {line}
+              {diff.lines.map(({ text, anchor }, index) => (
+                <div key={index} data-change={text[0]}>
+                  {anchor && annotate(path, anchor)}
+                  <span>{text}</span>
                 </div>
               ))}
             </div>
@@ -96,6 +76,24 @@ function FileRow({ sessionId, file: { path, status, added, removed } }: { sessio
         )}
       </div>
     </li>
+  );
+}
+
+export function ReviewChanges({ info, review, disabled, reload, version }: { info: SessionInfo; review: WorkspaceReview; disabled: boolean; reload: () => void; version: number }) {
+  return (
+    <ReviewActions info={info} review={review} disabled={disabled} reload={reload}>
+      {annotate =>
+        review.files.length ? (
+          <ul className="review-files" aria-label="Changed files">
+            {review.files.map(file => (
+              <FileRow key={`${version}:${review.revision}:${file.path}`} sessionId={info.id} file={file} annotate={annotate} />
+            ))}
+          </ul>
+        ) : (
+          <p className="faint">No changes yet</p>
+        )
+      }
+    </ReviewActions>
   );
 }
 
@@ -301,15 +299,7 @@ export function WorkspaceReviewDialog({ info }: { info: SessionInfo }) {
           <div role="status" className="review-notices">
             <Notices review={review} />
           </div>
-          {review.files.length ? (
-            <ul className="review-files" aria-label="Changed files">
-              {review.files.map(file => (
-                <FileRow key={`${version}:${file.path}`} sessionId={sessionId} file={file} />
-              ))}
-            </ul>
-          ) : (
-            <p className="faint">No changes yet</p>
-          )}
+          <ReviewChanges info={info} review={review} disabled={disabled} reload={reload} version={version} />
         </>
       )}
     </Frame>

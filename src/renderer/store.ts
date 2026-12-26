@@ -21,6 +21,7 @@ import type {
 import { forgetChat, keepSessions, remember, views } from './chatMemory.ts';
 import { pushDialog } from './dialogQueue.ts';
 import { dropDrafts, holdDraftTiles } from './drafts.ts';
+import { withMemory } from './projectMemory.ts';
 import { addSent, recallList } from './recall.ts';
 import { sidebarSessions } from './sessionOrder.ts';
 
@@ -232,7 +233,7 @@ export function sendMessage(pane: Pane, text: string, images: ImageAttachment[],
   const route = routeCommand(text, state.commands[pane.projectId]);
   switch (route.kind) {
     case 'omp':
-      return pane.send(text, images, queue);
+      return pane.send(pane.sessionId ? text : withMemory(pane.projectId, text), images, queue);
     case 'unavailable':
       return refuse(route.reason);
     case 'terminal':

@@ -1,0 +1,50 @@
+.dispatch-hub {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dispatch-hub section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  padding-block: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.dispatch-hub .row {
+  flex-wrap: wrap;
+}
+.dispatch-hub h3 {
+  font-size: 15px;
+}
+.dispatch-hub .faint {
+  font-size: 12px;
+}
+.dispatch-hub textarea {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+  resize: vertical;
+}
+.dispatch-hub input[type='number'] {
+  width: 104px;
+}
+.dispatch-hub summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.dispatch-prereqs {
+  display: grid;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+  padding-block: 8px;
+}
+.dispatch-description {
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.dispatch-description strong {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

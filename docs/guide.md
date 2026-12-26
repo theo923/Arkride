@@ -1,5 +1,15 @@
 # Arkride guide
 
+## Missions
+
+Open **Missions** in the title bar. Choose a project and session once, then switch between:
+
+- [Board](board.md) — find sessions across projects, queue tasks, check GitHub and hand work between desktop and NAS.
+- [Review](review.md) — review changes and feedback.
+- [Workspace](workspace.md) — manage checkpoints and previews.
+- [Dispatch](dispatch.md) — manage the queue, schedules and limits.
+- [Teams](teams.md) — choose presets and manage project memory.
+
 ## Orchestrator and workers
 
 - **Any provider, chosen per role.** Pick a model and thinking level for the orchestrator and a set of models for the workers, across any providers omp is signed in to. You can also move a single worker to another model, including a stopped one. Each provider’s newest models appear first. Dates come from the [Models.dev](https://models.dev/) snapshot bundled with Arkride, not a live lookup. Prices are omp’s base input and output rates in USD per million tokens. Hover over a price for the per-token rates.
