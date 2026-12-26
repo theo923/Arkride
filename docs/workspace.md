@@ -14,7 +14,9 @@ Install dependencies in the selected folder first. Arkride runs the command in t
 
 Each session can run one preview. The panel shows the latest output. **Open in browser** becomes available when the assigned address answers HTTP requests. It opens only that address in the system browser, not a link from server output. If the state stays at Starting, check the output for a different address or a missing dependency. Choose **Stop preview** before changing commands or taking a checkpoint. Switching tabs or closing Missions leaves the preview running. Removing the session or its copy, or quitting Arkride, stops managed previews.
 
-NAS and browser clients can use checkpoints, but cannot start desktop shell commands or open server-side loopback addresses as local previews.
+In an approved Chrome or Edge profile, choose **Request preview** in Missions → Workspace. Orbit can also request a preview when Orbit access is enabled. Both use the command above; neither can supply its own shell command. Confirm the requesting client, folder and command in Arkride’s native desktop prompt. Cancel is the default. If your project needs another command, start it directly on the desktop.
+
+The browser panel can inspect the output, stop the server and open a ready preview in a new tab in that profile. Approving an Orbit preview also lets paired devices read static resources from that port while the preview runs. Don’t expose sensitive content. NAS clients can use checkpoints but cannot start or view a desktop preview.
 
 ## Checkpoints
 

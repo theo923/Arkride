@@ -11,7 +11,7 @@ const maxQueuedBytes = 64 * 1024 * 1024;
 const authTimeout = 5000;
 const toolTimeout = 60_000;
 
-type Call = (method: string, args: unknown[]) => unknown;
+type Call = (method: string, args: unknown[], profile?: () => string | undefined) => unknown;
 
 export function dispatch(handlers: object, method: string, args: unknown[]) {
   if (typeof method !== 'string' || !Object.hasOwn(handlers, method)) throw new Error('Unknown method');
@@ -187,6 +187,10 @@ export class BrowserBridge {
     let heartbeat: NodeJS.Timeout | undefined;
     let discovered = false;
     let profile: string | undefined;
+    const approvedProfile = () => {
+      if (!profile || socket.readyState !== WebSocket.OPEN || this.#workers.get(profile)?.socket !== socket) return;
+      return this.#access.profiles.find(entry => entry.id === profile)?.name;
+    };
     let timer = setTimeout(() => socket.terminate(), authTimeout);
     socket.on('error', () => socket.terminate());
     socket.once('close', () => {
@@ -273,7 +277,7 @@ export class BrowserBridge {
       if (active >= 64) return send(socket, JSON.stringify({ id, error: 'Too many requests in progress. Try again shortly.' }));
       active++;
       try {
-        const result = await this.#call(method, args);
+        const result = await this.#call(method, args, profile ? approvedProfile : undefined);
         send(socket, JSON.stringify({ id, result }));
       } catch (error) {
         send(socket, JSON.stringify({ id, error: error instanceof Error ? error.message : String(error) }));

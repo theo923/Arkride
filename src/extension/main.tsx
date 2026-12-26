@@ -72,8 +72,13 @@ function attach() {
 }
 async function call(method: string, ...args: unknown[]) {
   if (!online) throw new Error('Disconnected from Arkride desktop.');
+  if (method === 'openLink' && typeof args[0] === 'string' && /^http:\/\/127\.0\.0\.1:\d+\/$/.test(args[0])) {
+    await chrome.tabs.create({ url: args[0], active: true });
+    return;
+  }
   const id = ++next;
-  const message = { id, method, args };
+  // Never transport shell input. Desktop consent determines the command.
+  const message = { id, method, args: method === 'previewStart' ? [args[0]] : args };
   const request = Promise.withResolvers<unknown>();
   post(message);
   pending.set(id, request);

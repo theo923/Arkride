@@ -14,3 +14,24 @@ body { display: flex; flex-direction: column; }
 .pairing strong { color: var(--fg); }
 #bar:has(.pairing) { flex: 1; overflow: auto; }
 .pairing button { margin-top: 12px; padding: 8px 14px; justify-content: center; cursor: pointer; }
+
+/* Chromium extension pages otherwise inherit the browser UI's smaller text size. */
+.missions, .app-dialog { font-size: 13px; }
+@media (width < 480px) {
+  .missions { width: 100vw; height: 100dvh; border: 0; border-radius: 0; }
+  .missions .mission-top { padding-block: 7px; gap: 5px; }
+  .missions .mission-top .mission-nav { justify-content: space-between; gap: 2px; }
+  .missions .mission-top .mission-nav button { font-size: 12px; padding-inline: 4px; }
+  .missions .mission-scope { padding-block: 7px; }
+  .missions .mission-scope label { flex: 2; }
+  .missions .mission-scope label:last-child { flex: 3; }
+  .missions .mission-entry { grid-template-columns: auto minmax(0, 1fr) auto; gap: 3px 6px; }
+  .missions .mission-list { max-height: 29dvh; }
+  .missions :is(input, textarea, select, button), .app-dialog button { max-width: 100%; }
+  .missions .row > *, .missions .review-imports > * { min-width: 0; }
+  .missions .mission-stack, .missions .mission-index { gap: 8px; }
+  .missions .workspace-hub .wh-row > code { overflow-wrap: anywhere; }
+  .app-dialog { max-height: calc(100dvh - 16px); overflow: auto; overflow-wrap: anywhere; }
+  .app-dialog footer { flex-wrap: wrap; }
+  .app-dialog button { white-space: normal; }
+}

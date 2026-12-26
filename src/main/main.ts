@@ -64,6 +64,7 @@ import { Dispatch, lastAnswer } from './dispatch.ts';
 import { loadHistory } from './history.ts';
 import type { MissionHost } from './missionHost.ts';
 import { checkpointBusy, cleanupPreviews, workspaceTools } from './workspaceTools.ts';
+import { remotePreview } from '../shared/remotePreview.ts';
 
 // The same bundle runs under Node in the container, where Electron is not installed.
 const web = !process.versions.electron;
@@ -1360,9 +1361,32 @@ const handlers = {
 
 export type Handlers = typeof handlers;
 
+const requestPreview = remotePreview({
+  cwd(id) {
+    const record = recordOf(id);
+    if (record.isolated && !record.workspace) throw new Error('This session has no working copy.');
+    return sessionProject(id);
+  },
+  async confirm(message, detail) {
+    reveal();
+    const answer = await desktop().dialog.showMessageBox(window!, {
+      type: 'warning',
+      message,
+      detail,
+      buttons: ['Cancel', 'Start preview'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    return answer.response === 1;
+  },
+  start: handlers.previewStart,
+});
+
 const browser = new BrowserBridge(
-  (method, args) => {
-    if (method.startsWith('preview')) throw new Error('Previews are available only in the desktop app');
+  (method, args, profile) => {
+    if (method.startsWith('preview') && (web || !profile?.())) throw new Error('Preview requires an approved desktop browser profile.');
+    if (method === 'previewStart') return requestPreview(args, profile);
     if (web && method === 'snapshot') for (const dialog of pendingDialogs()) push({ type: 'dialog', dialog });
     return dispatch(handlers, method, args);
   },
@@ -1412,7 +1436,10 @@ const orbitHost: OrbitHost = {
       })
       .sort((a, b) => Number(b.needsInput) - Number(a.needsInput) || Number(b.busy) - Number(a.busy) || b.updatedAt - a.updatedAt),
   workspace: snapshot,
-  call: async (method, args) => dispatch(handlers, method, args),
+  call: async (method, args) => {
+    if (method === 'previewStart') return requestPreview(args, () => (!web && store.data.settings.orbit ? 'Orbit' : undefined));
+    return dispatch(handlers, method, args);
+  },
   snapshot: async id => handlers.openSession(id),
   prompt: async (id, text, queue) => handlers.prompt(id, text, [], queue),
   abort: async id => handlers.abort(id),

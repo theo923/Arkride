@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AppSnapshot, SessionInfo } from '../shared/types.ts';
 import type { CheckpointInfo, CheckpointComparison, PreviewStatus } from '../shared/workspaceTools.ts';
+import { previewCommand } from '../shared/remotePreview.ts';
 import './workspaceHub.css';
 
 interface Props {
@@ -18,9 +19,10 @@ export function WorkspaceHub({ app, projectId, sessionId }: Props) {
 
 function Workspace({ item }: { item: SessionInfo }) {
   const { id } = item;
-  const desktop = !!window.arkride.pathFor;
+  const panel = !!window.arkride.browser && !window.arkride.pathFor;
+  const canPreview = panel || !!window.arkride.pathFor;
   const [preview, setPreview] = useState<PreviewStatus | null>(null);
-  const [command, setCommand] = useState('npm run dev -- --host {host} --port {port}');
+  const [command, setCommand] = useState(previewCommand);
   const [cwd, setCwd] = useState('');
   const [list, setList] = useState<CheckpointInfo[]>([]);
   const [name, setName] = useState('');
@@ -41,13 +43,13 @@ function Workspace({ item }: { item: SessionInfo }) {
   }, [call, id]);
   useEffect(() => {
     void refresh().catch(error => setError(String(error)));
-    if (!desktop) return;
+    if (!canPreview) return;
     let mounted = true;
     void call('previewStatus', id).then(
       result => {
         if (mounted && result) {
           setPreview(result);
-          setCommand(result.command);
+          if (!panel) setCommand(result.command);
         }
       },
       error => setError(String(error)),
@@ -55,7 +57,7 @@ function Workspace({ item }: { item: SessionInfo }) {
     return () => {
       mounted = false;
     };
-  }, [call, desktop, id, refresh]);
+  }, [call, canPreview, id, panel, refresh]);
   useEffect(() => {
     if (!preview?.running || pending) return;
     let active = true;
@@ -111,30 +113,40 @@ function Workspace({ item }: { item: SessionInfo }) {
       <section>
         <div className="wh-row">
           <h3>Live preview</h3>
-          {desktop && (
+          {canPreview && (
             <span className={preview?.state === 'Ready' ? 'wh-ready' : 'faint'} role="status">
               {preview?.state ?? 'Stopped'}
             </span>
           )}
         </div>
-        {!desktop ? (
+        {!canPreview ? (
           <p className="faint">Start previews in the desktop app. A server on a NAS or another computer isn’t on this browser’s loopback address.</p>
         ) : (
           <>
             <div className="wh-row">
-              <input aria-label="Preview command" spellCheck={false} disabled={preview?.running || pending} value={command} maxLength={2048} onChange={event => setCommand(event.target.value)} />
+              {panel ? (
+                <code>{preview?.running ? preview.command : previewCommand}</code>
+              ) : (
+                <input aria-label="Preview command" spellCheck={false} disabled={preview?.running || pending} value={command} maxLength={2048} onChange={event => setCommand(event.target.value)} />
+              )}
               {preview?.running ? (
                 <button disabled={pending} onClick={() => void run(async () => setPreview(await call('previewStop', id)))}>
                   Stop preview
                 </button>
               ) : (
                 <button className="primary" disabled={pending || !command.trim() || !cwd} onClick={() => void run(async () => setPreview(await call('previewStart', id, command)))}>
-                  Start preview
+                  {panel ? 'Request preview' : 'Start preview'}
                 </button>
               )}
             </div>
             <p className="faint">
-              Run only trusted shell commands. Use <code>{'{host}'}</code> and <code>{'{port}'}</code> or the HOST and PORT variables. Keep the server on loopback.
+              {panel ? (
+                'Approve the startup request on Arkride desktop. The project’s dev script must support host and port options. Only run trusted projects.'
+              ) : (
+                <>
+                  Run only trusted shell commands. Use <code>{'{host}'}</code> and <code>{'{port}'}</code> or the HOST and PORT variables. Keep the server on loopback.
+                </>
+              )}
             </p>
             {preview?.running && (
               <div className="wh-row">

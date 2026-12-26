@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { OrbitBridge } from '../src/main/orbitBridge.ts';
+import { Dispatch } from '../src/main/dispatch.ts';
+import { boardTools } from '../src/main/boardTools.ts';
 import { LOCAL_COMMANDS } from '../src/shared/commands.ts';
 import type { AgentMeta, AgentSnapshot, AppSnapshot, CommandInfo, Item, SessionInfo, SessionSnapshot, UiRequest } from '../src/shared/types.ts';
 
@@ -83,7 +85,7 @@ async function fixture(t: TestContext) {
   const main: AgentSnapshot = { meta: meta('main'), items: [], reports: [] };
   const view: SessionSnapshot = { id: 's1', agents: [main], todos: [], requests: [], queued: [], removed: [], git: null };
   /** What a handler answers; none answers undefined. */
-  const answers: Record<string, () => unknown> = {
+  const answers: Record<string, (...args: unknown[]) => unknown> = {
     commands: () => [command('tidy', 'skill'), command('compact', 'builtin'), ...LOCAL_COMMANDS],
   };
   const handOffs: (() => void)[] = [];
@@ -94,7 +96,7 @@ async function fixture(t: TestContext) {
       workspace: () => app,
       call: async (method, args) => {
         if (method !== 'commands') calls.push([method, ...args]);
-        return answers[method]?.();
+        return answers[method]?.(...args);
       },
       snapshot: async id => ({ ...view, id }),
       sessions: () => [],
@@ -125,7 +127,7 @@ async function fixture(t: TestContext) {
     assert.match(((await response.json()) as Reply).error!, reason);
     assert.equal(calls.length, before);
   };
-  return { app, main, view, calls, answers, handOffs, post, ask, act, refused };
+  return { folder, app, main, view, calls, answers, handOffs, post, ask, act, refused };
 }
 
 test('the workspace routes refuse what the others refuse, and only actions may be large', async t => {
@@ -152,6 +154,7 @@ test('the workspace names projects without folders or settings, and is sent agai
   const first = await ask('/workspace');
   const { revision, ...content } = first;
   assert.deepEqual(content, {
+    missions: true,
     projects: [
       { id: 'p1', name: 'demo' },
       { id: 'p2', name: 'other' },
@@ -278,6 +281,157 @@ test('each action reaches its handler with checked arguments', async t => {
     assert.deepEqual(await act('unqueue', { id: 's1', agent, message: queued }), { result: null });
     assert.deepEqual(calls, [['unqueue', 's1', agent, queued]]);
   }
+});
+
+test('phone actions share desktop dispatch state and enforce the managed launch limit', async t => {
+  const { folder, app, act, answers, main } = await fixture(t);
+  main.meta.cost = 1;
+  const host = {
+    folder,
+    app: () => app,
+    inspect: async () => [main],
+    live: () => [main],
+    busy: () => false,
+    launch: async () => assert.fail('No managed launch permitted'),
+  };
+  const dispatcher = new Dispatch(host);
+  Object.assign(answers, dispatcher.handlers, boardTools({ app: () => app, history: async () => [main] }));
+  const send = (method: string, ...args: unknown[]) => act('mission', { method, args });
+  const isolated = { ...assignment, approval: 'always-ask', isolated: true };
+  assert.deepEqual(await send('dispatchPause', true), { result: null });
+  assert.deepEqual(await send('dispatchLimit', 'p1', 2), { result: null });
+  assert.match((await send('missionStart', 'p1', isolated, 'Review')).error!, /limit reached/);
+  const { result: id } = await send('missionQueue', 'p1', isolated, 'Review', ['s2'], 1);
+  assert.equal(typeof id, 'string');
+  const desktop = new Dispatch(host);
+  const state = await desktop.handlers.dispatchStatus('p1');
+  assert.equal(state.cost, 2);
+  assert.equal(state.paused, true);
+  assert.equal(state.jobs[0]?.id, id);
+  await desktop.handlers.dispatchPause(false);
+  await desktop.tick();
+  assert.equal((await desktop.handlers.dispatchStatus('p1')).jobs[0]?.status, 'failed');
+  assert.match((await send('boardHandoff', '{"settings":{}}')).error!, /Mission request failed/);
+  const search = await send('boardSearch', 'Fix search');
+  assert.deepEqual(search.result, { hits: app.sessions.map(session => ({ id: session.id, source: 'Title', excerpt: 'Fix search' })), unavailable: [] });
+});
+
+test('mission requests reach only checked board and dispatch methods, preserving ids and priority', async t => {
+  const { act, calls, answers } = await fixture(t);
+  const id = '12345678-1234-1234-1234-123456789abc';
+  const isolated = { ...assignment, approval: 'always-ask', isolated: true, workersOff: false };
+  const handoff = { format: 'arkride-task-v1', task: 'Review', context: 'Fix search', unfinished: ['test'], diff: '' };
+  const url = 'https://github.com/owner/project/pull/9';
+  const github = { title: 'Check', body: 'https://example.org', state: 'OPEN', url, details: ['Passed'] };
+  const cases: [string, unknown[], unknown][] = [
+    ['boardHandoff', [JSON.stringify(handoff)], handoff],
+    ['boardGithub', ['owner/project', 9, 'pr'], github],
+    ['boardCreatePr', ['owner/project', 'main', 'feature/test', 'Title', '', true], url],
+    ['missionStart', ['p1', isolated, 'Start'], 's9'],
+    ['missionQueue', ['p1', isolated, 'Next', ['s1', 's2'], 2], id],
+    ['dispatchSchedule', ['p1', isolated, 'Repeat', 0, 60], id],
+    ['dispatchScheduleAction', [id, 'disable'], null],
+    ['dispatchPause', [true], null],
+    ['dispatchConcurrency', [3], null],
+    ['dispatchLimit', ['p1', 2.5], null],
+    ['dispatchLimit', ['p1', null], null],
+    ['dispatchCancel', [id], null],
+  ];
+  for (const [method, args, result] of cases) {
+    answers[method] = () => result;
+    assert.deepEqual(await act('mission', { method, args }), { result }, method);
+    assert.deepEqual(calls.pop(), [method, ...args]);
+  }
+});
+
+test('mission previews and checkpoint reviews do not reveal desktop commands, folders or diagnostics', async t => {
+  const { act, calls, answers } = await fixture(t);
+  const mission = (method: string, ...args: unknown[]) => act('mission', { method, args: ['s1', ...args] });
+  const entry = { id: '12345678-1234-1234-1234-123456789abc', name: 'Before', at: 42, count: 2 };
+  const revision = 'a'.repeat(64);
+  const comparison = { revision, files: [{ path: 'src/app.ts', action: 'Replace', from: 10, to: 12 }] };
+  const privateFields = { cwd: 'C:\\secret\\copy', command: 'local command', log: 'secret', settings: { password: 'secret' } };
+  answers.checkpointList = () => ({ ...privateFields, entries: [{ ...entry, ...privateFields }] });
+  answers.checkpointSave = answers.checkpointRestore = () => ({ ...entry, ...privateFields });
+  answers.checkpointCompare = () => ({ ...comparison, ...privateFields });
+  assert.deepEqual(await mission('checkpointList'), { result: { entries: [entry] } });
+  assert.deepEqual(await mission('checkpointSave', 'Before'), { result: entry });
+  assert.deepEqual(await mission('checkpointCompare', entry.id), { result: comparison });
+  assert.deepEqual(await mission('checkpointRestore', entry.id, revision, ['src/app.ts']), { result: entry });
+  assert.deepEqual(calls.pop(), ['checkpointRestore', 's1', entry.id, revision, ['src/app.ts']]);
+  for (const method of ['previewStart', 'previewStatus', 'previewStop']) {
+    answers[method] = () => ({ ...privateFields, url: 'http://127.0.0.1:51234/', running: true, state: 'Ready' });
+    assert.deepEqual(await mission(method), { result: { port: 51234, running: true, state: 'Ready' } });
+    assert.deepEqual(calls.pop(), [method, 's1']);
+  }
+  answers.previewStatus = () => null;
+  assert.deepEqual(await mission('previewStatus'), { result: null });
+  answers.previewStart = () => {
+    throw new Error(privateFields.cwd);
+  };
+  answers.previewStop = () => ({ ...privateFields, url: 'http://example.net:51234/', running: true, state: 'Ready' });
+  for (const method of ['previewStart', 'previewStop']) assert.match((await mission(method)).error!, /^Mission request failed\.[^\\]*$/);
+});
+
+test('mission search and digest project only the fields shown on the phone', async t => {
+  const { act, answers } = await fixture(t);
+  const secret = 'C:\\secret\\copy';
+  answers.boardSearch = () => ({
+    hits: [
+      { id: 's1', source: 'Title', excerpt: 'Safe', cwd: secret },
+      { id: 's2', source: 'Transcript', excerpt: secret },
+    ],
+    unavailable: [],
+    settings: secret,
+  });
+  assert.deepEqual((await act('mission', { method: 'boardSearch', args: ['search'] })).result, {
+    hits: [
+      { id: 's1', source: 'Title', excerpt: 'Safe' },
+      { id: 's2', source: 'Transcript', excerpt: '[Private text hidden]' },
+    ],
+    unavailable: [],
+  });
+  const job = { id: 'q', prompt: 'Review', priority: 1, after: [], status: 'failed', at: 1 };
+  const session = { id: 's1', title: 'Work', at: 3, busy: false, completed: true, result: 'All done' };
+  const metrics = { cost: 3, unknown: 0, running: 1, paused: false, concurrency: 1, limit: 4 };
+  answers.dispatchStatus = () => ({ ...metrics, settings: secret, jobs: [{ ...job, reason: 'token=private', assignment: secret }], schedules: [], sessions: [{ ...session, cwd: secret }] });
+  assert.deepEqual((await act('mission', { method: 'dispatchStatus', args: ['p1'] })).result, { ...metrics, jobs: [{ ...job, reason: '[Private text hidden]' }], schedules: [], sessions: [session] });
+});
+
+test('mission rejects untrusted methods, unsafe assignments, malformed actions and path escapes before dispatch', async t => {
+  const { refused } = await fixture(t);
+  const isolated = { ...assignment, approval: 'always-ask', isolated: true };
+  const key = '12345678-1234-1234-1234-123456789abc';
+  const bad: [string, unknown][] = [
+    ['settings', []],
+    ['constructor', []],
+    ['terminal', ['cmd']],
+    ['saveSettings', [{}]],
+    ['snapshot', []],
+    ['boardSearch', 'not positional'],
+    ['boardGithub', ['--hostname', 1, 'pr']],
+    ['boardCreatePr', ['owner/repo', 'main', 'work', 'PR', 'body', false]],
+    ['boardCreatePr', ['owner/repo', 'main', '--cmd', 'PR', 'body', true]],
+    ['missionStart', ['p1', assignment, 'Start']],
+    ['missionStart', ['p1', { ...isolated, approval: 'yolo' }, 'Start']],
+    ['missionStart', ['p1', isolated, '/terminal']],
+    ['missionQueue', ['p1', isolated, 'Task', ['s3'], 2]],
+    ['missionQueue', ['p1', isolated, 'Task', [], 3]],
+    ['dispatchSchedule', ['p1', isolated, 'Task', 1, 0]],
+    ['dispatchStatus', ['gone']],
+    ['dispatchPause', ['false']],
+    ['dispatchLimit', ['p1', -1]],
+    ['dispatchConcurrency', [9]],
+    ['dispatchScheduleAction', [key, 'delete']],
+    ['dispatchCancel', ['../file']],
+    ['checkpointRestore', ['s1', key, 'a'.repeat(64), ['../other']]],
+    ['checkpointRestore', ['s1', key, 'a'.repeat(64), ['.git/config']]],
+    ['checkpointCompare', ['s1', '../object']],
+    ['previewStart', ['s1', 'npm run arbitrary']],
+    ['previewStatus', ['gone']],
+    ['previewStop', []],
+  ];
+  for (const [method, args] of bad) await refused('mission', { method, args }, /Mission request failed/);
 });
 
 test('actions answer with what their handlers return, without account identities', async t => {
