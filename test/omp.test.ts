@@ -229,19 +229,36 @@ test('a queued message does not count its wait as part of its turn', () => {
   assert.equal(last?.kind === 'text' && last.usage?.ms, 1000);
 });
 
-test('a message from another agent shows as a notice with its whole body', () => {
-  const head = '<irc>\nIncoming IRC message from agent `Main`:\n\n';
-  const hint = 'If response expected, reply via `write` (`path: "agent://Main"`).\n</irc>';
-  const shown = (content: string) => {
-    const transcript = new Transcript();
-    transcript.message({ role: 'custom', display: true, content });
-    const item = transcript.items[0];
-    return item?.kind === 'notice' && item.text;
-  };
-  const body = 'Fix it.\n\nThen report.';
-  assert.equal(shown(`${head}${body}\n\n${hint}`), `Message from Main:\n\n${body}`);
-  assert.equal(shown(`${head}${body}\n\nSent while waiting. Answer when you can.\n\n${hint}`), `Message from Main:\n\n${body}`);
-  assert.equal(shown(`${head}${body}\n</irc>`), `${head}${body}\n</irc>`);
+test('incoming agent messages keep their sender and whole body on replay and live', () => {
+  const body = `Fix it.\n\n${'Details.\n'.repeat(2300)}\nThen report.`;
+  const message = (sender: string, extra = '') => ({
+    role: 'custom',
+    display: true,
+    content: `<irc>\nIncoming IRC message from agent \`${sender}\`:\n\n${body}\n\n${extra}If response expected, reply via \`write\` (\`path: "agent://${sender}"\`).\n</irc>`,
+  });
+  const transcript = new Transcript();
+  transcript.message(message('Main'));
+  transcript.apply({ type: 'message_end', message: message('Main', 'Sent while waiting. Answer when you can.\n\n') });
+  transcript.apply({ type: 'message_end', message: message('TestEngineer') });
+  transcript.notice('warning', body);
+  assert.deepEqual(transcript.items, [
+    { kind: 'notice', level: 'info', sender: 'Main', text: body },
+    { kind: 'notice', level: 'info', sender: 'Main', text: body },
+    { kind: 'notice', level: 'info', sender: 'TestEngineer', text: body },
+    { kind: 'notice', level: 'warning', text: body },
+  ]);
+});
+
+test('incomplete IRC and ordinary message labels stay plain notices', () => {
+  const transcript = new Transcript();
+  const incomplete = '<irc>\nIncoming IRC message from agent `Main`:\n\nFix it.\n</irc>';
+  const label = 'Message from Main:\n\nFix it.';
+  transcript.message({ role: 'custom', display: true, content: incomplete });
+  transcript.message({ role: 'custom', display: true, content: label });
+  assert.deepEqual(transcript.items, [
+    { kind: 'notice', level: 'info', text: incomplete },
+    { kind: 'notice', level: 'info', text: label },
+  ]);
 });
 
 test('quota keeps accounts apart, names model windows and skips what has no figure', () => {

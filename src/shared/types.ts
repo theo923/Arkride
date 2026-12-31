@@ -33,7 +33,7 @@ export type Item =
       todos?: TodoPhase[];
     }
   /** `markdown`: Arkride wrote `text` as markdown; other notices are shown as they are. */
-  | { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string; markdown?: true }
+  | { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string; markdown?: true; sender?: string }
   /** omp injected a rule (TTSR) into the agent's context. */
   | { kind: 'rule'; name: string; text: string }
   /** A skill the user invoked with `/skill:name`; `prompt` is what was typed. */

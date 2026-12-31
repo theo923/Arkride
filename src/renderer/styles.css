@@ -250,6 +250,16 @@
 .from { display: block; font-size: 12px; font-weight: 600; color: var(--muted); }
 .plain { white-space: pre-wrap; overflow-wrap: anywhere; }
 .plain.folded { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; overflow: hidden; }
+.sender-message { display: flex; align-items: flex-start; gap: 9px; }
+.sender-avatar {
+  display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: 50%;
+  color: white; font-size: 12px; font-weight: 700;
+}
+.sender-bubble {
+  min-width: 0; padding: 8px 12px; border-radius: 3px 12px 12px; overflow-wrap: anywhere;
+  background: color-mix(in oklab, var(--accent) 8%, var(--raised));
+}
+.sender-bubble > strong { display: block; margin-bottom: 2px; font-size: 12.5px; }
 .notice { color: var(--muted); font-size: 12.5px; }
 .notice .markdown strong { color: var(--fg); }
 .notice[data-level=error], .notice[data-level=warning] { padding: 8px 12px; border-radius: 6px; color: var(--fg); }

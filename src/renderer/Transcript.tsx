@@ -911,6 +911,19 @@ function Foldable({ text, keptKey }: { text: string; keptKey: string }) {
   );
 }
 
+function SenderAvatar({ sender }: { sender: string }) {
+  const name = sender.replace(/(?:Engineer|Designer)$/, '') || sender;
+  const initials = name.match(/[A-Z]/g);
+  const letters = initials && initials.length > 1 ? initials[0]! + initials[1]! : Array.from(name.toUpperCase()).slice(0, 2).join('');
+  let hue = 0;
+  for (let i = 0; i < sender.length; i++) hue = (hue * 37 + sender.charCodeAt(i)) % 360;
+  return (
+    <span className="sender-avatar" aria-hidden="true" style={{ backgroundColor: `oklch(48% 0.13 ${hue})` }}>
+      {letters}
+    </span>
+  );
+}
+
 const NO_WORKERS: AgentMeta[] = [];
 
 interface Props {
@@ -1035,6 +1048,17 @@ function TranscriptBody({ memory, items, workers = NO_WORKERS, parent = 'Orchest
             case 'thinking':
               return <Thinking key={index} keptKey={keptKey} item={item} />;
             case 'notice':
+              if (item.sender) {
+                return (
+                  <div key={index} className="sender-message">
+                    <SenderAvatar sender={item.sender} />
+                    <div className="sender-bubble">
+                      <strong>{item.sender}</strong>
+                      <Foldable keptKey={keptKey} text={item.text} />
+                    </div>
+                  </div>
+                );
+              }
               return (
                 <div key={index} className="notice" data-level={item.level}>
                   {item.markdown ? <Markdown text={item.text} /> : <Foldable keptKey={keptKey} text={item.text} />}

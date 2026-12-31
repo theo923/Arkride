@@ -74,8 +74,10 @@ function messageOf(item: Item) {
     case 'tool':
       if (item.status !== 'done' && item.status !== 'error') return undefined;
       return { role: 'toolResult', toolName: item.name, content: cut([item.intent, item.output].filter(Boolean).join('\n')), isError: item.status === 'error' };
-    case 'notice':
-      return { role: 'toolResult', toolName: 'Arkride', content: cut(item.text), isError: item.level === 'error' };
+    case 'notice': {
+      const text = item.sender ? `Message from ${item.sender}:\n\n${item.text}` : item.text;
+      return { role: 'toolResult', toolName: 'Arkride', content: cut(text), isError: item.level === 'error' };
+    }
     default:
       return undefined;
   }

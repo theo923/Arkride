@@ -217,7 +217,7 @@ export class Transcript {
 
   notice(level: 'info' | 'warning' | 'error', text: string, markdown?: true) {
     const last = this.items.at(-1);
-    if (last?.kind === 'notice' && last.text === text) return;
+    if (last?.kind === 'notice' && !last.sender && last.text === text) return;
     this.#append({ kind: 'notice', level, text, ...(markdown && { markdown }) });
   }
 
@@ -453,12 +453,13 @@ export class Transcript {
           this.#append({ kind: 'skill', name, ...(prompt && { prompt: shorten(prompt) }) });
           break;
         }
-        const text = shorten(textOf(message.content));
-        const irc = IRC.exec(text);
+        const content = textOf(message.content);
+        const irc = IRC.exec(content);
         if (irc) {
-          this.notice('info', `Message from ${irc[1]}:\n\n${irc[2]}`);
+          this.#append({ kind: 'notice', level: 'info', sender: irc[1]!, text: irc[2]! });
           break;
         }
+        const text = shorten(content);
         // The results themselves are in each worker's own transcript.
         const workers = [...text.matchAll(/<task-result id="([^"]+)"/g)].map(match => match[1]);
         this.notice('info', workers.length ? `Results in from ${workers.join(', ')}` : text);
