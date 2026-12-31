@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { Dispatch } from '../src/main/dispatch.ts';
+import { isolatedModel } from '../src/shared/isolated.ts';
 import type { AgentSnapshot, AppSnapshot, Assignment, SessionInfo } from '../src/shared/types.ts';
 
 const assignment: Assignment = { planner: { model: '', thinking: '' }, workers: [], approval: 'always-ask' };
@@ -180,6 +181,25 @@ test('launch rechecks cost after isolation and validates untrusted queue inputs'
   await assert.rejects(api.dispatchSchedule('p', assignment, 'work', 1, 0), /interval/);
   await assert.rejects(api.dispatchLimit('p', NaN), /USD/);
   assert.equal(started.length, 0);
+});
+
+test('dispatch cannot start, queue or schedule isolated roles or commands', async t => {
+  const { api, started } = await setup(t);
+  const isolated = { model: isolatedModel('11111111-1111-4111-8111-111111111111'), thinking: '' };
+  for (const choice of [
+    { ...assignment, planner: isolated },
+    { ...assignment, workers: [isolated] },
+    { ...assignment, workers: [{ ...isolated, model: 'isolated/other' }] },
+  ]) {
+    await assert.rejects(api.missionStart('p', choice, 'work'), /model/);
+    await assert.rejects(api.missionQueue('p', choice, 'work', [], 1), /model/);
+    await assert.rejects(api.dispatchSchedule('p', choice, 'work', 1, 10), /model/);
+  }
+  await assert.rejects(api.missionQueue('p', assignment, '  /isolated work', [], 1), /isolated/);
+  const { jobs, schedules } = await api.dispatchStatus('p');
+  assert.deepEqual(jobs, []);
+  assert.deepEqual(schedules, []);
+  assert.deepEqual(started, []);
 });
 
 test('archiving stops future launches; forgetting removes project dispatch records', async t => {

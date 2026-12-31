@@ -1,4 +1,5 @@
 import { type KeyboardEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ISOLATED_PROVIDER, isolatedModel } from '../shared/isolated.ts';
 import type { ModelChoice, ModelInfo } from '../shared/types.ts';
 import { withModel } from '../shared/webuiModel.ts';
 import { Icon } from './Icon.tsx';
@@ -6,7 +7,7 @@ import { providerName } from './providerNames.ts';
 import { call, loadModels, loadWebui, useStore } from './store.ts';
 import { WorkerLimit } from './WorkerLimit.tsx';
 
-type PickerProps = { label: string } & (
+type PickerProps = { label: string; projectId?: string; copy?: boolean } & (
   | {
       multiple?: false;
       value: ModelChoice;
@@ -20,6 +21,10 @@ type PickerProps = { label: string } & (
     }
   | {
       multiple: true;
+      planner: ModelChoice;
+      running?: boolean;
+      readOnly: boolean;
+      manageIsolated?: () => void;
       value: ModelChoice[];
       onChange: (value: ModelChoice[]) => void;
       /** No workers: the orchestrator does all the work; `value` is kept. */
@@ -35,13 +40,14 @@ const entry = (pane: HTMLElement) => pane.querySelector<HTMLElement>(CHOSEN) ?? 
 
 /** Open WebUI's place among the providers; no omp provider can have this id. */
 const WEBUI = ':webui';
-const groupName = (provider: string) => (provider === WEBUI ? 'Open WebUI' : providerName(provider));
 
 export function ModelPicker(props: PickerProps) {
-  const { label } = props;
+  const { label, projectId, copy } = props;
   const off = !!props.multiple && props.off;
-  /** The models picked, without "omp default". */
-  const selected = props.multiple ? props.value : props.value.model ? [props.value] : [];
+  const inherited = props.multiple && ISOLATED_PROVIDER.test(props.planner.model) ? props.planner : undefined;
+  const showModels = !off && !inherited;
+  /** Inherited workers leave the session’s omp choices untouched. */
+  const selected = inherited ? [inherited] : props.multiple ? props.value : props.value.model ? [props.value] : [];
   const field = props.multiple ? undefined : props.field;
   const loaded = useStore(state => state.models);
   const models = loaded && (field?.models ?? loaded);
@@ -51,7 +57,7 @@ export function ModelPicker(props: PickerProps) {
   const webuiError = useStore(state => state.webuiError);
   const webuiLoading = useStore(state => state.webuiLoading);
   const { webui } = app.settings;
-  const hasWebui = !field && !!webui.url && app.hasWebuiKey;
+  const hasWebui = !field && !inherited && !!webui.url && app.hasWebuiKey;
   /** The Open WebUI model in use as a worker, or ''. */
   const webuiModel = props.multiple && hasWebui ? webui.model : '';
   const webuiName = catalog?.models.find(model => model.id === webuiModel)?.name ?? webuiModel;
@@ -66,29 +72,41 @@ export function ModelPicker(props: PickerProps) {
   /** The provider clicked; null shows the current model's, or every match while searching. */
   const [picked, setPicked] = useState<string | null>(null);
   const inUse = selected[0]?.model;
-  const byId = (id: string) => models?.find(model => model.id === id);
+  const profiles = useMemo(() => new Map(app.isolatedProviders?.filter(entry => entry.projectId === projectId).map(entry => [isolatedModel(entry.id), entry])), [app.isolatedProviders, projectId]);
+  const groupName = (provider: string) => (profiles.has(provider) ? `${profiles.get(provider)!.name} (isolated)` : provider === WEBUI ? 'Open WebUI' : providerName(provider));
+  const byId = (id: string): ModelInfo | undefined => {
+    const profile = profiles.get(id);
+    return profile ? { id, provider: id, name: profile.modelName, thinking: [] } : models?.find(model => model.id === id);
+  };
   const chosen = inUse ? byId(inUse) : undefined;
-  const nameOf = (id: string) => byId(id)?.name ?? id;
+  const nameOf = (id: string) => (profiles.has(id) ? `${groupName(id)} · ${profiles.get(id)!.modelName}` : ISOLATED_PROVIDER.test(id) ? 'Unavailable isolated model' : (byId(id)?.name ?? id));
   const isChosen = (id: string) => (props.multiple ? selected.some(choice => choice.model === id) : inUse === id);
   const allowDefault = props.multiple || props.allowDefault;
 
-  // Open WebUI first, then providers by id. Filtering preserves newest-first order within a provider.
+  // Session-only choices stay separate from omp, even while its list loads.
   const groups = useMemo(() => {
-    if (!open || off) return new Map<string, ModelInfo[]>();
+    if (!open || !showModels) return new Map<string, ModelInfo[]>();
     const words = query.toLowerCase().split(/\s+/);
     const has = (text: string) => words.every(word => text.toLowerCase().includes(word));
-    const matching = (list: ModelInfo[]) => list.filter(model => has(`${model.id} ${model.name} ${groupName(model.provider)}`));
-    const omp = Map.groupBy(matching(models ?? []), model => model.provider);
-    if (!hasWebui) return omp;
+    const matches = (model: ModelInfo) => has(`${model.id} ${model.name} ${groupName(model.provider)}`);
+    const providers = new Map<string, ModelInfo[]>();
+    for (const [id, profile] of profiles) if (has(`${groupName(id)} ${profile.modelName} ${profile.model}`)) providers.set(id, [byId(id)!]);
+    for (const model of models ?? []) {
+      if (ISOLATED_PROVIDER.test(model.provider) || ISOLATED_PROVIDER.test(model.id) || !matches(model)) continue;
+      const group = providers.get(model.provider);
+      if (group) group.push(model);
+      else providers.set(model.provider, [model]);
+    }
+    if (!hasWebui) return providers;
     const served = (catalog?.models ?? []).map(({ id, name }) => ({ id, name, provider: WEBUI, thinking: [] }));
     if (catalog && webuiModel && !served.some(model => model.id === webuiModel)) {
       served.push({ id: webuiModel, name: `${webuiModel} (not on this server)`, provider: WEBUI, thinking: [] });
     }
-    const found = matching(served);
-    return found.length || has(groupName(WEBUI)) ? new Map([[WEBUI, found], ...omp]) : omp;
-  }, [open, off, models, query, hasWebui, catalog, webuiModel]);
-  const firstOmp = [...groups.keys()].find(provider => provider !== WEBUI);
-  const fallback = query ? null : (chosen?.provider ?? (webuiModel ? WEBUI : (firstOmp ?? (hasWebui ? WEBUI : null))));
+    const found = served.filter(matches);
+    return found.length || has(groupName(WEBUI)) ? new Map([[WEBUI, found], ...providers]) : providers;
+  }, [open, showModels, models, query, hasWebui, catalog, webuiModel, profiles]);
+  const firstOmp = [...groups.keys()].find(provider => provider !== WEBUI && !profiles.has(provider));
+  const fallback = query ? null : chosen && groups.has(chosen.provider) ? chosen.provider : webuiModel ? WEBUI : (firstOmp ?? groups.keys().next().value ?? null);
   const shown = picked !== null && groups.has(picked) ? picked : fallback;
 
   useLayoutEffect(() => {
@@ -132,7 +150,7 @@ export function ModelPicker(props: PickerProps) {
       panel.current!.hidePopover();
       return;
     }
-    if (off) return; // No search field or panes to move between.
+    if (!showModels) return; // No search field or panes to move between.
     const target = event.target as HTMLElement;
     const panes = [providerPane.current!, modelPane.current!];
     const pane = panes.find(element => element.contains(target));
@@ -160,6 +178,7 @@ export function ModelPicker(props: PickerProps) {
       key={model.id}
       className="model"
       {...(props.multiple ? { role: 'checkbox', 'aria-checked': isChosen(model.id) } : { 'aria-pressed': isChosen(model.id) })}
+      disabled={profiles.has(model.id) && copy}
       onClick={() => pick(model.id)}
     >
       <span className="model-details">
@@ -179,6 +198,29 @@ export function ModelPicker(props: PickerProps) {
   );
 
   const paneOf = (provider: string, entries: ModelInfo[]) => {
+    const profile = profiles.get(provider);
+    if (profile)
+      return (
+        <>
+          <p className="faint">
+            {props.multiple
+              ? 'The omp orchestrator sends a text task and receives only the status. No MCP access.'
+              : 'Each message starts fresh with text only. If enabled, workers use this same model and return results to this orchestrator.'}{' '}
+            Provider charges may apply.
+          </p>
+          {props.multiple && (
+            <p>
+              {profile.workerAccess !== 'read-write'
+                ? 'Read-only'
+                : props.readOnly
+                  ? 'Read-only because this session uses Ask before any change.'
+                  : 'Read-write · Review each file before applying changes.'}
+            </p>
+          )}
+          {copy && !props.multiple && <p>Turn off Isolated copy to use the approved project folder.</p>}
+          {entries.map(modelButton)}
+        </>
+      );
     if (provider !== WEBUI) return entries.map(modelButton);
     if (!props.multiple) return <p className="faint">Open WebUI models can only be workers, because the orchestrator has access to this PC. Choose one under Workers.</p>;
     return (
@@ -204,7 +246,8 @@ export function ModelPicker(props: PickerProps) {
   };
 
   const none = field?.none ?? 'omp default';
-  const ompLabel = selected.length > 1 ? `${selected.length} models` : inUse ? nameOf(inUse) : none;
+  const firstIsolated = selected.find(choice => profiles.has(choice.model));
+  const ompLabel = selected.length > 1 ? (firstIsolated ? `${groupName(firstIsolated.model)} + ${selected.length - 1}` : `${selected.length} models`) : inUse ? nameOf(inUse) : none;
   const ompTitle = selected.length > 1 ? selected.map(choice => nameOf(choice.model)).join(', ') : ompLabel;
   const plusWebui = webuiName && `+ ${webuiName}`;
 
@@ -219,7 +262,7 @@ export function ModelPicker(props: PickerProps) {
         <button type="button" className="picker" popoverTarget={id} style={{ anchorName: `--${id}` }} title={off ? `${label}: off` : `${label}: ${ompTitle}${plusWebui && ` ${plusWebui}`}`}>
           <span className="faint">{label}</span>
           <span className="picker-name">{off ? 'off' : ompLabel}</span>
-          {!off && selected.length === 1 && selected[0]!.thinking && <span className="faint">{selected[0]!.thinking}</span>}
+          {showModels && selected.length === 1 && selected[0]!.thinking && <span className="faint">{selected[0]!.thinking}</span>}
           {!off && plusWebui && <span className="picker-name">{plusWebui}</span>}
           <Icon name="chevron" />
         </button>
@@ -237,7 +280,11 @@ export function ModelPicker(props: PickerProps) {
           if (!opened) return;
           setQuery('');
           setPicked(null);
-          (off ? offBox : search).current!.focus();
+          if (!showModels) {
+            offBox.current!.focus();
+            return;
+          }
+          search.current!.focus();
           // A list with an error is not kept, so opening again tries the provider again.
           if (modelsError) void loadModels(false);
           if (webuiError && !field) void loadWebui();
@@ -248,15 +295,46 @@ export function ModelPicker(props: PickerProps) {
             No workers
           </button>
         )}
-        {props.multiple && !off && (
+        {props.multiple && (!off || inherited) && (
           <div className="picker-limit">
             <WorkerLimit value={app.settings.maxWorkers} onChange={maxWorkers => void call('saveSettings', { ...app.settings, maxWorkers }, '')} />
             <p className="faint">For all sessions.</p>
           </div>
         )}
-        {off ? (
-          <p className="faint">The orchestrator does all the work itself. A running session changes once its current work is done.</p>
-        ) : (
+        {off && <p className="faint">The orchestrator does all the work itself. Clear “No workers” to enable workers.</p>}
+        {props.multiple && props.running && !inherited && <p className="faint">Worker model changes take effect on the next turn.</p>}
+        {props.multiple && props.manageIsolated && !inherited && app.isolatedProviders && (projectId || copy) && (
+          <div className="picker-isolated">
+            <button
+              type="button"
+              className="link"
+              onClick={() => {
+                panel.current?.hidePopover();
+                props.manageIsolated?.();
+              }}
+            >
+              Manage isolated providers
+            </button>
+            {copy ? (
+              <p className="faint">{projectId ? 'Turn off Isolated copy to use isolated providers.' : 'Isolated providers require a new session with Isolated copy off.'}</p>
+            ) : !profiles.size ? (
+              <p className="faint">
+                {app.isolatedProviders?.length
+                  ? 'No isolated providers approved for this project. Edit Allowed project or add a provider.'
+                  : 'Add a provider and choose this project to enable isolated workers.'}
+              </p>
+            ) : (
+              <p className="faint">Choose a provider marked (isolated). No MCP access. You review each file change.</p>
+            )}
+          </div>
+        )}
+        {inherited && (
+          <p className="faint">
+            When enabled, workers use <strong>{ompLabel}</strong> with the orchestrator’s service, project, file permissions and MCP access. They return results to this orchestrator and cannot start
+            other workers. Each task may cost extra.
+          </p>
+        )}
+        {showModels && (
           <>
             <div className="row">
               <input

@@ -11,8 +11,9 @@ test('only messages whose words reach the model carry attachments', () => {
   for (const text of ['hello', '', '/mnt/x is full', '/skill:tdd go', '/mcp:docs:ask why', '/fix it', '/queue later', '/queue: /skill:tdd']) assert.ok(carries(text), text);
   for (const text of ['/clear', '/model:opus', '/new', '/settings', '/quit', '/queue /clear']) assert.ok(!carries(text), text);
   assert.ok(!takesAttachments('/clear', []), 'before the commands are loaded');
+  for (const text of ['/isolated', '/isolated review', '/isolated:11111111-1111-4111-8111-111111111111 inspect'])
+    assert.ok(!takesAttachments(text, []), 'An isolated worker gets only the explicit task, even before commands load');
 });
-
 test('omp gets paths, Open WebUI the text in a fence the file cannot close', () => {
   const message = {
     text: '',

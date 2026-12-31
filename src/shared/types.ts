@@ -1,3 +1,5 @@
+import type { IsolatedProvider } from './isolated.ts';
+
 export type Status = 'idle' | 'running' | 'waiting' | 'completed' | 'failed' | 'aborted';
 
 /** `pending` is a tool call held for the user's approval. */
@@ -50,7 +52,7 @@ export interface ShellStep {
 export interface AgentMeta {
   /** `main` for the orchestrator, else the worker's id, unique within the session. */
   id: string;
-  kind: 'main' | 'omp' | 'webui';
+  kind: 'main' | 'omp' | 'webui' | 'isolated';
   role: string;
   task: string;
   model: string;
@@ -93,6 +95,8 @@ export interface UiRequest {
   prefill?: string;
   secret?: boolean;
   approval?: boolean;
+  /** Desktop-only review. A null before means a new file. */
+  isolatedChange?: { path: string; before: string | null; after: string };
   html?: string;
 }
 
@@ -423,6 +427,8 @@ export interface WebuiCatalog {
 }
 
 export interface AppSnapshot {
+  /** Only available to the trusted desktop settings and model picker. */
+  isolatedProviders?: IsolatedProvider[];
   /** Read-only desktop status; never a source of local project or session ids. */
   peer?: {
     name: string;

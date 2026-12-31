@@ -9,8 +9,9 @@ import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { TERMINAL_COMMANDS, type TerminalCommand } from '../shared/commands.ts';
+import { isolatedCommand, TERMINAL_COMMANDS, type TerminalCommand } from '../shared/commands.ts';
 import { toggled } from '../shared/accountAccess.ts';
+import { hasIsolated, ISOLATED_PROVIDER, isolatedId, type IsolatedInput, type IsolatedProvider } from '../shared/isolated.ts';
 import { snapshotRouting } from '../shared/sessionRouting.ts';
 import type {
   AdvisorFile,
@@ -39,6 +40,7 @@ import type {
 } from '../shared/types.ts';
 import { installCommand } from '../shared/types.ts';
 import { readAdvisorFile, saveAdvisorFile, watchdogFiles } from './advisor.ts';
+import { isPrivateModel as registeredPrivateModel, listIsolated, migrateIsolatedModel, removeIsolated, resolveIsolated, saveIsolated } from './isolatedProfiles.ts';
 import type { Background, Work } from './background.ts';
 import { captureBehindWindow } from './capture.ts';
 import { BrowserBridge, dispatch } from './browserBridge.ts';
@@ -46,7 +48,7 @@ import { registerBrowser, withdrawEndpoint } from './nativeBrowser.ts';
 import type { BrowserActionRequest } from '../shared/browser.ts';
 import { OrbitBridge, type OrbitHost } from './orbitBridge.ts';
 import { adoptDataFolder, dropWebuiModels } from './migrate.ts';
-import { imageExtension, readImage } from './image.ts';
+import { dropSessionImages, imageExtension, readSessionImage } from './image.ts';
 import { openLocalPath } from './localPath.ts';
 import { clampReportMinutes, clampTokenCheck, clampWorkers } from '../shared/limits.ts';
 import { listMcp, type McpFiles, projectMcpFile, removeMcp, saveMcp, setMcpEnabled, userMcpFile } from './mcp.ts';
@@ -76,6 +78,7 @@ import type { MissionHost } from './missionHost.ts';
 import { checkpointBusy, cleanupPreviews, workspaceTools } from './workspaceTools.ts';
 import { remotePreview } from '../shared/remotePreview.ts';
 import { openPeer } from './peer.ts';
+import { watchRenderer } from './rendererRecovery.ts';
 
 // The same bundle runs under Node in the container, where Electron is not installed.
 const web = !process.versions.electron;
@@ -87,6 +90,9 @@ const tray: typeof TrayRuntime | undefined = web ? undefined : require('./backgr
 const companions: typeof CompanionRuntime | undefined = web ? undefined : require('./companion.ts');
 const data = process.env.ARKRIDE_DATA || (web ? '/config/arkride' : adoptDataFolder(desktop().app.getPath('appData')));
 if (!web) desktop().app.setPath('userData', data);
+const primary = web || desktop().app.requestSingleInstanceLock();
+// A duplicate has no windows or work to drain. Exit before desktop setup.
+if (!primary) desktop().app.exit(0);
 const workspaces = new Workspaces(join(data, 'workspaces'));
 
 const MAC = process.platform === 'darwin';
@@ -104,6 +110,7 @@ const BUILD = web ? null : readStamp(join(__dirname, '../build.json'));
 const MODE = updateMode(web || desktop().app.isPackaged, process.execPath, process.env);
 let window: ElectronRuntime.BrowserWindow | null = null;
 let background: Background | null = null;
+let recoverOnReveal: (() => void) | undefined;
 let companion: CompanionRuntime.Companion | undefined;
 /** A quit is under way: closing the window no longer hides it. */
 let quitting = false;
@@ -131,12 +138,44 @@ let updateTimer: NodeJS.Timeout | undefined;
 let peer: AppSnapshot['peer'];
 let closePeer: (() => void) | undefined;
 
-function desktopSnapshot(app = snapshot()): AppSnapshot {
-  return peer ? { ...app, peer } : app;
+const desktopIsolatedEnabled = !web && WINDOWS && process.env.ARKRIDE_NETWORK_SANDBOX !== '1';
+
+function isPrivateModel(model: string) {
+  return desktopIsolatedEnabled ? registeredPrivateModel(model) : ISOLATED_PROVIDER.test(model);
+}
+
+function migratePrivateRoles(project: Project, records: SessionRecord[]) {
+  for (const record of records) {
+    if (record.projectId !== project.id) continue;
+    for (const role of [record.planner, ...record.workers]) {
+      if (!isPrivateModel(role.model)) continue;
+      if (!isolatedId(role.model)) {
+        const migrated = migrateIsolatedModel(role.model, project.path);
+        if (isolatedId(migrated)) role.model = migrated;
+      }
+      record.desktopOnly = true;
+    }
+  }
+}
+
+let changingProfile = false;
+
+// Cache only picker visibility. Assignment and launch always recheck the profile.
+let pickerProjects = new Map<string, string>();
+let isolatedProviders: IsolatedProvider[] | undefined;
+
+function desktopSnapshot(update?: AppSnapshot): AppSnapshot {
+  const app = update ?? fullSnapshot();
+  if (desktopIsolatedEnabled && (!update || !isolatedProviders || app.projects.length !== pickerProjects.size || app.projects.some(({ id, path }) => pickerProjects.get(id) !== path))) {
+    pickerProjects = new Map(app.projects.map(({ id, path }) => [id, path]));
+    isolatedProviders = listIsolated(app.projects);
+  }
+  return { ...app, ...(peer && { peer }), ...(desktopIsolatedEnabled && { isolatedProviders }) };
 }
 
 function push(message: Push) {
-  browser.push(message);
+  if (message.type === 'app') browser.push({ type: 'app', app: publicSnapshot(message.app) });
+  else if (message.type === 'session' ? !privateSession(message.id) : message.type !== 'focus' || !privateSession(message.sessionId)) browser.push(message);
   if (window && !window.isDestroyed()) {
     window.webContents.send('push', message.type === 'app' ? { type: 'app', app: desktopSnapshot(message.app) } : message);
   }
@@ -147,7 +186,7 @@ function push(message: Push) {
 function refreshQuota(): Promise<Quota> {
   quotaRun ??= readQuota(host.omp, store.folder)
     .then(
-      (accounts): Quota => ({ accounts }),
+      (accounts): Quota => ({ accounts: accounts.filter(account => !isPrivateModel(account.provider)) }),
       (error: Error): Quota => ({ accounts: quota.accounts, error: error.message }),
     )
     .then(next => {
@@ -188,7 +227,10 @@ function updateState(): UpdateState {
 /** Brings the window up; on macOS it may have been closed while the app stayed. */
 function reveal() {
   if (!window) createWindow();
-  else background?.show();
+  else {
+    background?.show();
+    recoverOnReveal?.();
+  }
 }
 
 /** Quit, chosen in the tray or the macOS app menu. */
@@ -225,7 +267,31 @@ async function checkForUpdate() {
   publishUpdate();
 }
 
-function snapshot(): AppSnapshot {
+function privateSession(id: string) {
+  const record = sessions.get(id)?.record ?? store.data.sessions.find(entry => entry.id === id);
+  return record && (record.desktopOnly || hasIsolated(record));
+}
+
+function requirePublic(id: string) {
+  if (privateSession(id)) throw new Error('This session is only available on the desktop.');
+}
+
+function publicSnapshot(app: AppSnapshot): AppSnapshot {
+  // fullSnapshot preserves the store's session order.
+  return {
+    ...app,
+    sessions: app.sessions.filter((_, i) => {
+      const record = store.data.sessions[i]!;
+      return !record.desktopOnly && !hasIsolated(record);
+    }),
+  };
+}
+
+function snapshot() {
+  return publicSnapshot(fullSnapshot());
+}
+
+function fullSnapshot(): AppSnapshot {
   const { projects, settings } = store.data;
   return {
     projects,
@@ -294,7 +360,7 @@ const saver = createSaver(
 
 function changed() {
   saver.save();
-  push({ type: 'app', app: snapshot() });
+  push({ type: 'app', app: fullSnapshot() });
   orbit?.refresh();
 }
 
@@ -317,11 +383,17 @@ const host: SessionHost = {
   get webui() {
     return webui();
   },
+  isolatedIds(cwd) {
+    if (!desktopIsolatedEnabled || changingProfile) return [];
+    return listIsolated([{ id: 'current', name: '', path: cwd }])
+      .filter(entry => entry.projectId === 'current')
+      .map(entry => entry.id);
+  },
   quota: () => refreshQuotaAgain(),
   pet: (live, agent, signal) => companion?.events?.observe(live, agent, signal),
   push(id, state, agents) {
     push({ type: 'session', id, state, agents });
-    orbit?.push(id, state, agents.main);
+    if (!privateSession(id)) orbit?.push(id, state, agents.main);
     publishUpdate(); // Work and queued messages show up here.
     background?.refresh();
     // A settled session or a finished worker shows up here as an agent that is no longer at work.
@@ -387,7 +459,7 @@ function markChanges(sessionId: string, has: boolean) {
   if (has === changedCopies.has(sessionId)) return;
   if (has) changedCopies.add(sessionId);
   else changedCopies.delete(sessionId);
-  push({ type: 'app', app: snapshot() });
+  push({ type: 'app', app: fullSnapshot() });
 }
 
 function projectOf(id: string) {
@@ -421,9 +493,138 @@ function mcpChanged() {
   for (const entry of sessions.values()) entry.reload();
 }
 
-function mcpAfterChange(files: McpFiles) {
-  mcpChanged();
-  return { servers: listMcp(files), effect: "Applies from each session's next message; a session that is still working picks it up once it finishes." };
+function requireNativeModel({ model }: Pick<ModelChoice, 'model'>) {
+  if (typeof model !== 'string' || isPrivateModel(model)) throw new Error('Private models require an isolated desktop session role.');
+}
+
+function onlyFields(value: object, fields: string[]) {
+  if (Object.keys(value).some(key => !fields.includes(key))) throw new Error('Unexpected configuration field.');
+}
+
+function checkIsolated(projectId: string, assignment: Assignment, desktop: boolean, command = false) {
+  const { planner, workers, routing } = assignment;
+  if (routing) onlyFields(routing, ['fallbackModels', 'preferredAccounts', 'disabledAccounts']);
+  routing?.fallbackModels.forEach(choice => {
+    onlyFields(choice, ['model', 'thinking']);
+    requireNativeModel(choice);
+  });
+  for (const provider of [...Object.keys(routing?.preferredAccounts ?? {}), ...Object.keys(routing?.disabledAccounts ?? {})]) requireNativeModel({ model: provider });
+  const checkRole = (choice: ModelChoice) => {
+    onlyFields(choice, ['model', 'thinking']);
+    const id = isolatedId(choice.model);
+    if (!id || choice.thinking !== '') return requireNativeModel(choice);
+    if (!desktop) throw new Error('Use the desktop composer for isolated tasks.');
+    resolveIsolated(id, projectOf(projectId).path);
+  };
+  checkRole(planner);
+  workers.forEach(checkRole);
+  if (!command && !hasIsolated(assignment)) return;
+  if (!desktop) throw new Error('Use the desktop composer for isolated tasks.');
+  if (changingProfile) throw new Error('Wait for the profile update to finish.');
+  if (assignment.isolated) throw new Error('Private models cannot work in a project copy or merge session.');
+  if (command && !listIsolated([projectOf(projectId)]).some(entry => entry.projectId === projectId)) throw new Error('No isolated profile is approved for this project.');
+}
+
+/** Only trusted desktop IPC can run or configure the isolated profile. */
+function interactiveHandlers(local: boolean) {
+  const desktopIsolated = local && desktopIsolatedEnabled;
+
+  function interactiveRecord(id: string) {
+    const record = recordOf(id);
+    if (!desktopIsolated) requirePublic(id);
+    return record;
+  }
+
+  function mcp(projectId: string | null, providerId: string | undefined, edit?: { scope: McpScope; apply(files: McpFiles): void }) {
+    let files: McpFiles;
+    if (providerId === undefined) files = mcpFiles(projectId);
+    else {
+      if (!desktopIsolated || changingProfile || projectId !== null || typeof providerId !== 'string') throw new Error('Invalid isolated MCP scope.');
+      const profile = listIsolated(store.data.projects).find(entry => entry.id === providerId);
+      if (!profile) throw new Error('This isolated profile is unavailable.');
+      const { agent } = resolveIsolated(providerId, projectOf(profile.projectId).path);
+      files = { user: join(agent, 'mcp.json'), isolated: true };
+    }
+    let effect: string | undefined;
+    if (edit) {
+      if (edit.scope !== 'user' && (files.isolated || edit.scope !== 'project')) throw new Error('Invalid MCP scope.');
+      requireIdleTools();
+      edit.apply(files);
+      if (!files.isolated) mcpChanged();
+      effect = files.isolated ? 'Applies to the next isolated task.' : "Applies from each session's next message; a session that is still working picks it up once it finishes.";
+    }
+    return { servers: listMcp(files), ...(effect && { effect }) };
+  }
+
+  return {
+    async createSession(projectId: string, assignment: Assignment, prompt: string, images: ImageAttachment[]) {
+      if (isolatedCommand.test(prompt.trimStart())) checkIsolated(projectId, assignment, desktopIsolated, true);
+      return addSession(
+        projectId,
+        assignment,
+        images,
+        () => {
+          // Remember permissions, but keep this session's models and routing out of Settings.
+          store.data.settings.defaults.approval = assignment.approval;
+          return { title: '', prompt };
+        },
+        desktopIsolated,
+      );
+    },
+    assign(id: string, planner: ModelChoice, workers: ModelChoice[], workersOff?: boolean, routing?: SessionRouting) {
+      const record = interactiveRecord(id);
+      checkIsolated(
+        record.projectId,
+        { planner, workers, routing: routing ?? record.routing, approval: record.approval, isolated: !!(record.isolated || record.workspace || record.merge) },
+        desktopIsolated,
+      );
+      if (hasIsolated({ planner, workers })) record.desktopOnly = true;
+      return session(id).assign(planner, workers, workersOff, routing);
+    },
+    async switchWorkerModel(id: string, workerId: string, model: string) {
+      requireNativeModel({ model });
+      interactiveRecord(id);
+      const { models } = await handlers.models(true);
+      const accounts = await handlers.quota();
+      // The assignment may have changed or a merge begun during the reads.
+      interactiveRecord(id);
+      return session(unmerging(id)).switchWorkerModel(workerId, model, models, accounts);
+    },
+    messageWorker(id: string, workerId: string, text: string, images: ImageAttachment[], queue: boolean) {
+      const record = interactiveRecord(id);
+      checkIsolated(record.projectId, record, desktopIsolated);
+      const live = session(unmerging(id));
+      live.takeOver();
+      return live.messageWorker(workerId, text, images, queue);
+    },
+    answer(id: string, requestId: string, answer: UiAnswer) {
+      interactiveRecord(id);
+      return session(id).answer(requestId, answer);
+    },
+    decide(id: string, workerId: string, callId: string, approve: boolean) {
+      interactiveRecord(id);
+      return session(id).decide(workerId, callId, approve);
+    },
+    prompt(id: string, text: string, images: ImageAttachment[], queue: boolean) {
+      const record = interactiveRecord(id);
+      checkIsolated(record.projectId, record, desktopIsolated, isolatedCommand.test(text.trimStart()));
+      if (isolatedCommand.test(text.trimStart())) record.desktopOnly = true;
+      const live = session(unmerging(id));
+      live.takeOver(text);
+      return live.prompt(text, images, queue);
+    },
+    mcpList: (projectId: string | null, providerId?: string) => mcp(projectId, providerId),
+    mcpSave(projectId: string | null, server: McpServerInput, providerId?: string) {
+      return mcp(projectId, providerId, { scope: server.scope, apply: files => saveMcp(files, server) });
+    },
+    mcpRemove(projectId: string | null, scope: McpScope, name: string, providerId?: string) {
+      return mcp(projectId, providerId, { scope, apply: files => removeMcp(files, scope, name) });
+    },
+    mcpSetEnabled(projectId: string | null, scope: McpScope, name: string, enabled: boolean, providerId?: string) {
+      if (typeof enabled !== 'boolean') throw new Error('Invalid MCP enablement.');
+      return mcp(projectId, providerId, { scope, apply: files => setMcpEnabled(files, scope, name, enabled) });
+    },
+  };
 }
 
 function session(id: string): Session {
@@ -497,6 +698,7 @@ async function dropSessions(matches: (entry: { id: string; projectId: string }) 
     dropped.map(async record => {
       cleanupPreviews(record.id);
       await sessions.get(record.id)?.delete();
+      await dropSessionImages(store.folder, record.id).catch((error: Error) => appendLog(store.folder, forLog(`Could not remove pictures for session ${record.id}: ${error.message}`)));
       // Read now: the copy may have been under construction.
       const { workspace, isolated, projectId } = record;
       const project = (workspace || isolated) && projects.find(entry => entry.id === projectId);
@@ -539,11 +741,11 @@ async function merge<T>(sessionId: string, run: (found: IsolatedSession) => Prom
   if (sessions.get(sessionId)?.hasWork) throw new Error('This session is still working');
   merging.add(sessionId);
   try {
-    push({ type: 'app', app: snapshot() });
+    push({ type: 'app', app: fullSnapshot() });
     return await run(found);
   } finally {
     merging.delete(sessionId);
-    push({ type: 'app', app: snapshot() });
+    push({ type: 'app', app: fullSnapshot() });
     void readChanges(sessionId);
   }
 }
@@ -753,7 +955,8 @@ async function changedSessions(projectId: string, ids: string[]) {
 }
 
 /** Stores a new session, in its own copy when `isolated`. `admit` runs once the copy is made and says what to send it. */
-async function addSession(projectId: string, assignment: Assignment, images: ImageAttachment[], admit: () => Pick<SessionRecord, 'title' | 'merge'> & { prompt: string }) {
+async function addSession(projectId: string, assignment: Assignment, images: ImageAttachment[], admit: () => Pick<SessionRecord, 'title' | 'merge'> & { prompt: string }, desktopIsolated = false) {
+  checkIsolated(projectId, assignment, desktopIsolated);
   const id = randomUUID();
   const project = projectOf(projectId);
   const { isolated } = assignment;
@@ -768,7 +971,21 @@ async function addSession(projectId: string, assignment: Assignment, images: Ima
     throw error;
   }
   const { prompt, ...named } = admitted;
-  store.data.sessions.push({ id, projectId, updatedAt: Date.now(), planner, workers, workersOff, routing, approval, isolated, workspace, assistants: [], ...named });
+  store.data.sessions.push({
+    id,
+    projectId,
+    updatedAt: Date.now(),
+    planner,
+    workers,
+    workersOff,
+    routing,
+    approval,
+    isolated,
+    workspace,
+    desktopOnly: hasIsolated(assignment) || isolatedCommand.test(prompt.trimStart()),
+    assistants: [],
+    ...named,
+  });
   const created = session(id);
   void created.prompt(prompt, images).catch(error => created.report(error));
   return id;
@@ -901,9 +1118,10 @@ const dispatcher = new Dispatch({
   busy(id) {
     return !!sessions.get(id)?.hasWork || finalizing.has(id) || merging.has(id) || checkpointBusy(id);
   },
-  live: id => sessions.get(id)?.agents,
+  live: id => (privateSession(id) ? undefined : sessions.get(id)?.agents),
   async inspect(id) {
     const live = sessions.get(id);
+    requirePublic(id);
     const record = recordOf(id);
     const file = record.sessionFile;
     const agentsNow = live?.agents;
@@ -922,6 +1140,7 @@ const dispatcher = new Dispatch({
     return agents;
   },
   launch(projectId, assignment, prompt, admit) {
+    if (isolatedCommand.test(prompt.trimStart())) return Promise.reject(new Error('Send /isolated directly from the main composer.'));
     return addSession(projectId, assignment, [], () => {
       if (quitting || updating) throw new Error('Arkride is shutting down or updating');
       admit();
@@ -935,8 +1154,12 @@ const missionHost: MissionHost = {
     return store.folder;
   },
   app: snapshot,
-  snapshot: id => session(id).snapshot(),
+  snapshot(id) {
+    requirePublic(id);
+    return session(id).snapshot();
+  },
   async history(id) {
+    requirePublic(id);
     const record = recordOf(id);
     const live = sessions.get(id);
     const agents = live?.agents;
@@ -944,7 +1167,10 @@ const missionHost: MissionHost = {
     if (agents && (live?.hasWork || agents.some(agent => agent.items.length))) return agents.map(agent => ({ ...agent, reports: agent.meta.id === 'main' ? record.reports : undefined }));
     return file && existsSync(file) ? historyAgents(record, file) : [];
   },
-  cwd: sessionProject,
+  cwd(id) {
+    requirePublic(id);
+    return sessionProject(id);
+  },
   start: dispatcher.handlers.missionStart,
 };
 
@@ -966,7 +1192,7 @@ const handlers = {
     projectOf(projectId);
     const files: string[] = [];
     for (const record of store.data.sessions) {
-      if (record.projectId === projectId && record.sessionFile) files.push(record.sessionFile);
+      if (!record.desktopOnly && !hasIsolated(record) && record.projectId === projectId && record.sessionFile) files.push(record.sessionFile);
     }
     return readPerformance(files, Date.now());
   },
@@ -1007,27 +1233,9 @@ const handlers = {
     const cwd = projectId === null ? store.folder : projectOf(projectId).path;
     return toolUpdates(host.omp, cwd, mcpFiles(projectId), ids, mcpChanged);
   },
-  mcpList: (projectId: string | null) => ({ servers: listMcp(mcpFiles(projectId)) }),
-  mcpSave(projectId: string | null, server: McpServerInput) {
-    requireIdleTools();
-    const files = mcpFiles(projectId);
-    saveMcp(files, server);
-    return mcpAfterChange(files);
-  },
-  mcpRemove(projectId: string | null, scope: McpScope, name: string) {
-    requireIdleTools();
-    const files = mcpFiles(projectId);
-    removeMcp(files, scope, name);
-    return mcpAfterChange(files);
-  },
-  mcpSetEnabled(projectId: string | null, scope: McpScope, name: string, enabled: boolean) {
-    requireIdleTools();
-    const files = mcpFiles(projectId);
-    setMcpEnabled(files, scope, name, enabled);
-    return mcpAfterChange(files);
-  },
-  readImage(sessionId: string, path: string) {
-    return readImage(path, sessionProject(sessionId));
+  ...interactiveHandlers(false),
+  readImage(sessionId: string, path: string, key?: string) {
+    return readSessionImage(store.folder, sessionId, path, sessionProject(sessionId), key);
   },
   async openLocalPath(sessionId: string, href: string): Promise<void> {
     if (web) throw new Error(`Open this path on the server: ${href}`);
@@ -1035,10 +1243,12 @@ const handlers = {
   },
   models(refresh: boolean) {
     if (refresh) models = null;
-    models ??= listModels(host.omp, store.folder, MODEL_DATES).catch(error => {
-      models = null;
-      throw error;
-    });
+    models ??= listModels(host.omp, store.folder, MODEL_DATES)
+      .then(list => ({ models: list.models.filter(model => !isPrivateModel(model.id) && !isPrivateModel(model.provider)) }))
+      .catch(error => {
+        models = null;
+        throw error;
+      });
     return models;
   },
   commands(projectId: string) {
@@ -1119,13 +1329,6 @@ const handlers = {
     const project = store.data.projects.find(entry => entry.id === id);
     if (project) await desktop().shell.openPath(project.path);
   },
-  async createSession(projectId: string, assignment: Assignment, prompt: string, images: ImageAttachment[]) {
-    return addSession(projectId, assignment, images, () => {
-      // Remember permissions, but keep this session's models and routing out of Settings.
-      store.data.settings.defaults.approval = assignment.approval;
-      return { title: '', prompt };
-    });
-  },
   async mergeSession(projectId: string, sessionIds: string[], reviewed: string[] = []) {
     projectOf(projectId);
     requireReview(mergeable(projectId, sessionIds), reviewed);
@@ -1152,7 +1355,9 @@ const handlers = {
   removeSession: (id: string) => dropSessions(entry => entry.id === id),
   async forkSession(sessionId: string) {
     const source = session(unmerging(sessionId));
+    requirePublic(sessionId);
     const record = await source.fork();
+    checkIsolated(record.projectId, record, false);
     const { workspace } = source.record;
     if (workspace) record.workspace = await isolate(record.projectId, record.id, { sessionId, workspace });
     store.data.sessions.push(record);
@@ -1224,12 +1429,16 @@ const handlers = {
     }
     return conflicts;
   },
-  setAdvisor: (sessionId: string, on: boolean) => session(sessionId).setAdvisor(on),
+  setAdvisor(sessionId: string, on: boolean) {
+    if (on && hasIsolated(recordOf(sessionId))) throw new Error('Advisors are unavailable with isolated providers.');
+    return session(sessionId).setAdvisor(on);
+  },
   async advisorRead(projectId: string) {
     const files = await watchdogFiles(projectOf(projectId).path);
     return { project: readAdvisorFile('project', files.project), user: readAdvisorFile('user', files.user) };
   },
   async advisorSave(projectId: string, file: Pick<AdvisorFile, 'scope' | 'instructions' | 'advisors'>) {
+    file.advisors.forEach(requireNativeModel);
     const files = await watchdogFiles(projectOf(projectId).path);
     const saved = saveAdvisorFile(files[file.scope], file);
     for (const entry of sessions.values()) if (file.scope === 'user' || entry.record.projectId === projectId) entry.advisorChanged();
@@ -1270,31 +1479,13 @@ const handlers = {
     changed();
     session(id).note(`${resolved ? 'Marked resolved' : 'Dismissed'} by you: ${item.text}`);
   },
-  prompt: (id: string, text: string, images: ImageAttachment[], queue: boolean) => {
-    const live = session(unmerging(id));
-    live.takeOver(text);
-    return live.prompt(text, images, queue);
-  },
   unqueue: (id: string, workerId: string | null, message: QueuedMessage) => session(id).unqueue(workerId, message),
   abort: (id: string) => session(id).abort(),
-  answer: (id: string, requestId: string, answer: UiAnswer) => session(id).answer(requestId, answer),
-  assign: (id: string, planner: ModelChoice, workers: ModelChoice[], workersOff?: boolean, routing?: SessionRouting) => session(id).assign(planner, workers, workersOff, routing),
-  messageWorker: (id: string, workerId: string, text: string, images: ImageAttachment[], queue: boolean) => {
-    const live = session(unmerging(id));
-    live.takeOver();
-    return live.messageWorker(workerId, text, images, queue);
-  },
   stopWorker: (id: string, workerId: string) => session(id).stopWorker(workerId),
   removeWorker: (id: string, workerId: string) => session(id).removeWorker(workerId),
-  decide: (id: string, workerId: string, callId: string, approve: boolean) => session(id).decide(workerId, callId, approve),
-  switchWorkerModel: async (id: string, workerId: string, model: string) => {
-    const { models } = await handlers.models(true);
-    const accounts = await handlers.quota();
-    // Checked after the reads: a merge may have begun during them.
-    return session(unmerging(id)).switchWorkerModel(workerId, model, models, accounts);
-  },
   /** Ranks this provider's account first for new sessions; `null` leaves the choice to omp again. */
   async preferAccount(provider: string, accountId: string | null) {
+    requireNativeModel({ model: provider });
     let identity;
     if (accountId !== null) {
       const { accounts } = await handlers.quota();
@@ -1309,6 +1500,7 @@ const handlers = {
   },
   /** Changes the account default for new sessions and Apply Settings. omp stays signed in. */
   async setAccountEnabled(provider: string, accountId: string, enabled: boolean) {
+    requireNativeModel({ model: provider });
     const off = store.data.settings.disabledAccounts?.[provider] ?? [];
     // An account omp no longer lists is turned back on by its key.
     let key = enabled && off.includes(accountId) ? accountId : undefined;
@@ -1333,6 +1525,13 @@ const handlers = {
   },
   /** An empty key keeps the saved one. */
   async saveSettings(settings: Settings, webuiKey: string) {
+    onlyFields(settings.defaults, ['planner', 'workers', 'workersOff', 'approval', 'routing', 'isolated']);
+    onlyFields(settings.webui, ['url', 'model', 'toolIds', 'knowledgeIds', 'webSearch', 'approval']);
+    for (const choice of [settings.defaults.planner, ...settings.defaults.workers, settings.mergeModel, ...(settings.fallbackModels ?? [])]) {
+      if (choice === undefined) continue;
+      onlyFields(choice, ['model', 'thinking']);
+      requireNativeModel(choice);
+    }
     const otherOmp = settings.ompPath !== store.data.settings.ompPath;
     const hadAssistant = webui() !== null;
     if (otherOmp) {
@@ -1350,7 +1549,10 @@ const handlers = {
     const maxWorkers = clampWorkers(settings.maxWorkers);
     const otherLimit = maxWorkers !== store.data.settings.maxWorkers;
     store.data.settings = {
-      ...settings,
+      ompPath: settings.ompPath,
+      defaults: settings.defaults,
+      mergeModel: settings.mergeModel,
+      webui: settings.webui,
       maxWorkers,
       workerTokenCheck,
       progressReportMinutes,
@@ -1413,10 +1615,35 @@ const handlers = {
   },
 };
 
-export type Handlers = typeof handlers;
+async function changeProfile(existing: boolean, update: () => Promise<void>) {
+  if (changingProfile) throw new Error('Wait for the profile update to finish.');
+  if (existing) {
+    for (const live of sessions.values()) {
+      if (live.hasWork && (live.record.desktopOnly || hasIsolated(live.record))) throw new Error('Wait for isolated sessions to finish before changing a profile.');
+    }
+  }
+  changingProfile = true;
+  try {
+    await update();
+    models = null;
+    pickerProjects.clear();
+    isolatedProviders = undefined;
+    push({ type: 'app', app: fullSnapshot() });
+  } finally {
+    changingProfile = false;
+  }
+}
+
+const profileHandlers = {
+  saveIsolated: (input: IsolatedInput) => changeProfile(input.id !== undefined, () => saveIsolated(input, store.data.projects)),
+  removeIsolated: (id: string) => changeProfile(true, () => removeIsolated(id)),
+};
+
+export type Handlers = typeof handlers & typeof profileHandlers;
 
 const requestPreview = remotePreview({
   cwd(id) {
+    requirePublic(id);
     const record = recordOf(id);
     if (record.isolated && !record.workspace) throw new Error('This session has no working copy.');
     return sessionProject(id);
@@ -1436,9 +1663,13 @@ const requestPreview = remotePreview({
   },
   start: handlers.previewStart,
 });
+function guardRemote(args: unknown[]) {
+  if (typeof args[0] === 'string') requirePublic(args[0]);
+}
 
 const browser = new BrowserBridge(
   (method, args, profile) => {
+    guardRemote(args);
     if (method.startsWith('preview') && (web || !profile?.())) throw new Error('Preview requires an approved desktop browser profile.');
     if (method === 'previewStart') return requestPreview(args, profile);
     if (web && method === 'snapshot') for (const dialog of pendingDialogs()) push({ type: 'dialog', dialog });
@@ -1473,6 +1704,7 @@ const orbitHost: OrbitHost = {
   sessions: () =>
     store.data.sessions
       .flatMap(record => {
+        if (record.desktopOnly || hasIsolated(record)) return [];
         const project = store.data.projects.find(entry => entry.id === record.projectId);
         if (!project) return [];
         const live = sessions.get(record.id);
@@ -1492,19 +1724,30 @@ const orbitHost: OrbitHost = {
       .sort((a, b) => Number(b.needsInput) - Number(a.needsInput) || Number(b.busy) - Number(a.busy) || b.updatedAt - a.updatedAt),
   workspace: snapshot,
   call: async (method, args) => {
+    guardRemote(args);
     if (method === 'previewStart') return requestPreview(args, () => (!web && store.data.settings.orbit ? 'Orbit' : undefined));
     return dispatch(handlers, method, args);
   },
-  snapshot: async id => handlers.openSession(id),
+  snapshot: async id => {
+    requirePublic(id);
+    return handlers.openSession(id);
+  },
   prompt: async (id, text, queue) => handlers.prompt(id, text, [], queue),
-  abort: async id => handlers.abort(id),
+  abort: async id => {
+    requirePublic(id);
+    return handlers.abort(id);
+  },
   answer: (id, requestId, answer) => handlers.answer(id, requestId, answer),
   models: async () => (await handlers.models(false)).models,
   setModel: async (id, model) => {
+    requirePublic(id);
     const { workers, workersOff } = recordOf(id);
     await handlers.assign(id, { model, thinking: '' }, workers, workersOff);
   },
-  skills: async id => (await handlers.commands(recordOf(id).projectId)).flatMap(({ name, description, source }) => (source === 'skill' ? { name: name.replace(/^skill:/, ''), description } : [])),
+  skills: async id => {
+    requirePublic(id);
+    return (await handlers.commands(recordOf(id).projectId)).flatMap(({ name, description, source }) => (source === 'skill' ? { name: name.replace(/^skill:/, ''), description } : []));
+  },
 };
 
 /** Follows the setting. */
@@ -1525,7 +1768,7 @@ function trustDesktop(event: Electron.IpcMainInvokeEvent) {
 
 function registerDesktop() {
   const { ipcMain, screen, desktopCapturer, Menu, dialog } = desktop();
-  const desktopHandlers = { ...handlers, snapshot: () => desktopSnapshot() };
+  const desktopHandlers = { ...handlers, ...interactiveHandlers(true), ...(desktopIsolatedEnabled && profileHandlers), snapshot: () => desktopSnapshot() };
   ipcMain.handle('call', (event, method: string, args: unknown[]) => {
     trustDesktop(event);
     return dispatch(desktopHandlers, method, args);
@@ -1636,6 +1879,7 @@ function createWindow() {
   if (!MAC) window.setMenu(null);
   window.on('closed', () => {
     window = null;
+    recoverOnReveal = undefined;
     // It must not keep the app going by itself.
     companion?.destroy();
   });
@@ -1655,9 +1899,13 @@ function createWindow() {
   const loaded = window;
   window.webContents.on('dom-ready', () => resendDialogs(loaded));
   background = new Background(window, work, () => void confirmQuit());
+  let closing = false;
   window.on('close', event => {
     // An update asked first, in the window.
-    if (quitting || (updating && !building) || !work().length) return;
+    if (quitting || (updating && !building) || !work().length) {
+      closing = true;
+      return;
+    }
     event.preventDefault();
     // Hidden while full screen, a macOS window leaves a black screen behind.
     if (MAC && window!.isFullScreen()) {
@@ -1673,7 +1921,26 @@ function createWindow() {
   });
   // Windows is shutting down or signing out: end omp now rather than leave it to be killed.
   window.on('session-end', () => app.quit());
-  void window.loadFile(PAGE);
+  recoverOnReveal = watchRenderer(
+    loaded,
+    PAGE,
+    () => !closing && !quitting && !(updating && !building) && !loaded.isDestroyed() && !loaded.webContents.isDestroyed(),
+    async () => {
+      try {
+        const { response } = await desktop().dialog.showMessageBox(loaded, {
+          type: 'error',
+          message: 'Arkride could not display the window.',
+          detail: 'Retry loading the interface without restarting your sessions.',
+          buttons: ['Retry', 'Cancel'],
+          cancelId: 1,
+        });
+        return response === 0;
+      } catch (error) {
+        appendLog(data, forLog(`Could not offer a window reload: ${(error as Error).message}`));
+        return false;
+      }
+    },
+  );
   companion?.apply();
 }
 
@@ -1730,9 +1997,8 @@ async function serve() {
 if (web) void serve();
 else {
   const { app, nativeTheme, dialog, Menu, safeStorage } = desktop();
-  registerDesktop();
-  if (!app.requestSingleInstanceLock()) app.quit();
-  else {
+  if (primary) {
+    registerDesktop();
     // Before anything starts omp, git or a terminal.
     if (MAC) adoptLoginPath();
     app.setAppUserModelId('dev.zerom.arkride');
@@ -1742,6 +2008,10 @@ else {
     void app.whenReady().then(() => {
       try {
         store = new Store(data, safeStorage);
+        if (desktopIsolatedEnabled) {
+          for (const project of store.data.projects) migratePrivateRoles(project, store.data.sessions);
+          for (const { project, sessions } of store.data.archived) migratePrivateRoles(project, sessions);
+        }
         tray!.allowNotifications(() => store.data.settings.desktopNotifications);
       } catch (error) {
         // Not damage, which `Store` deals with: the file could not be read or moved. Nothing is written over it.
@@ -1754,7 +2024,7 @@ else {
         id => sessions.get(id)?.agents.find(agent => agent.meta.kind === 'main')?.meta.progressPercent,
         status => {
           peer = status;
-          if (window && !window.isDestroyed()) window.webContents.send('push', { type: 'app', app: desktopSnapshot() });
+          if (window && !window.isDestroyed()) window.webContents.send('push', { type: 'app', app: desktopSnapshot(fullSnapshot()) });
         },
       );
       if (link) {

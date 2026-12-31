@@ -9,6 +9,7 @@ import { commandIcon } from './commandIcons.ts';
 import { attachShortcut, composerShortcut, queueShortcut } from './composerShortcuts.ts';
 import { MAC } from './platform.ts';
 import { outgoing, readText } from './attachments.ts';
+import { isolatedRoute } from './isolatedRouting.ts';
 import { desktopTabs, TabButton, TabChips, TabRows, useAttachedTabs } from './BrowserTabs.tsx';
 import { beginSend, type Draft, type DraftFile, editDraft, endSend, readDraft, subscribeDrafts } from './drafts.ts';
 import { step } from './recall.ts';
@@ -93,6 +94,8 @@ interface ComposerProps {
   commands?: CommandInfo[];
   /** An Open WebUI worker's: it takes pictures and the text of files, and has no commands, search or connectors. */
   webui?: boolean;
+  /** Send only what was typed, leaving attachments and search behind for a regular turn. */
+  textOnly?: boolean;
   /** The agent has `browser_tab`, so tabs can be attached where there is a browser. Workers do not. */
   usesTabs?: boolean;
   /** Next-step ideas offered above the box; choosing one fills it and sends nothing. */
@@ -105,7 +108,8 @@ interface ComposerProps {
 }
 
 export function Composer(props: ComposerProps) {
-  const { placeholder, sendLabel, autoFocus, disabled, onSend, onStop, active, queued, onUnqueue, commands, webui, usesTabs, draftKey, suggestions, suggestionsBelow, note, children } = props;
+  const { placeholder, sendLabel, autoFocus, disabled, onSend, onStop, active, queued, onUnqueue, commands, webui, textOnly, usesTabs, draftKey, suggestions, suggestionsBelow, note, children } =
+    props;
   const draft = useSyncExternalStore(subscribeDrafts, () => readDraft(draftKey));
   const { text, images, files, tabs, search } = draft;
   /** The row the arrows chose; null while the user has not moved. */
@@ -114,6 +118,7 @@ export function Composer(props: ComposerProps) {
   // Until focused, a restored draft must not open the command menu.
   const [blurred, setBlurred] = useState(true);
   const projectId = useStore(state => state.projectId)!;
+  const profiles = useStore(state => state.app!.isolatedProviders);
   const area = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -150,6 +155,7 @@ export function Composer(props: ComposerProps) {
 
   /** Pictures are attached as such, anything else by its path where it has one, or for Open WebUI by its text. */
   const attach = (chosen: File[]) => {
+    if (textOnly) return;
     const fitting: File[] = [];
     const paths: DraftFile[] = [];
     const texts: File[] = [];
@@ -205,18 +211,24 @@ export function Composer(props: ComposerProps) {
   };
 
   const canSend = ({ text, images, files, tabs }: Draft) =>
-    !disabled && (text.trim() !== '' || images.length > 0 || files.length > 0 || tabs.length > 0) && images.every(image => image.data) && files.every(file => file.path || file.text !== undefined);
+    !disabled &&
+    (textOnly
+      ? !!text.trim()
+      : (text.trim() !== '' || images.length > 0 || files.length > 0 || tabs.length > 0) && images.every(image => image.data) && files.every(file => file.path || file.text !== undefined));
   const ready = canSend(draft);
   const send = (queue: boolean) => {
     const current = readDraft(draftKey);
     if (!canSend(current)) return;
     set({ error: '' });
     // A command that would not take the attachments goes bare, and they wait for the next message.
-    const bare = !webui && !takesAttachments(current.text.trim(), commands ?? []);
+    const direct = isolatedRoute(current.text.trim(), profiles, projectId);
+    if (direct?.error) return set({ error: direct.error });
+    if (direct && (webui || textOnly)) return set({ error: 'Use /isolated in the main message box with an omp orchestrator.' });
+    const bare = !!direct || textOnly || (!webui && !takesAttachments(current.text.trim(), commands ?? []));
     const message = beginSend(draftKey, bare);
     const typed = message.text.trim();
     // The current tab is added to what is sent only, so a refused message does not pin it to the draft.
-    onSend(outgoing({ ...message, tabs: bare ? [] : attached }, search), message.images, queue && !!active).then(
+    onSend(direct?.text ?? (textOnly ? typed : outgoing({ ...message, tabs: bare ? [] : attached }, search)), message.images, queue && !!active).then(
       () => {
         endSend(draftKey);
         if (typed) recordSent(projectId, typed);
@@ -315,7 +327,7 @@ export function Composer(props: ComposerProps) {
             ))}
           </ul>
         )}
-        {(images.length > 0 || files.length > 0 || attached.length > 0 || search) && (
+        {!textOnly && (images.length > 0 || files.length > 0 || attached.length > 0 || search) && (
           <div className="attachments">
             {images.map((image, position) => {
               const preview = image.data && { src: `data:${image.mimeType};base64,${image.data}`, alt: `Image ${position + 1}` };
@@ -389,6 +401,7 @@ export function Composer(props: ComposerProps) {
             const shortcut = composerShortcut(event, MAC);
             if (shortcut) {
               event.preventDefault();
+              if (textOnly) return;
               if (shortcut === 'attach') picker.current!.click();
               else send(true);
               return;
@@ -467,7 +480,7 @@ export function Composer(props: ComposerProps) {
           </div>
         )}
         <div className="composer-bar">
-          <Menu icon="plus" label="Add" title="Add files and more" disabled={disabled}>
+          <Menu icon="plus" label="Add" title={textOnly ? 'Isolated providers take text only' : 'Add files and more'} disabled={disabled || textOnly}>
             <button role="menuitem" onClick={() => picker.current!.click()}>
               <Icon name="attach" />
               {anyFile ? 'Add photos & files' : 'Add photos'}

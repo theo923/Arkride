@@ -57,7 +57,7 @@ export function adoptLoginPath() {
   process.env.PATH = macPath(process.env, homedir(), /^PATH=(.*)$/m.exec(printed)?.[1] ?? '');
 }
 
-/** One `omp --mode rpc-ui` process. */
+/** One omp RPC process. */
 export class OmpClient {
   #child: ChildProcessWithoutNullStreams;
   #pending = new Map<string, PromiseWithResolvers<unknown>>();
@@ -69,12 +69,13 @@ export class OmpClient {
   #dead: Error | null = null;
   #onExit: (error: Error) => void;
 
-  constructor(options: { omp: string; cwd: string; args: string[]; onFrame: (frame: Frame) => void; onExit: (error: Error) => void }) {
+  constructor(options: { omp: string; cwd: string; args: string[]; mode?: 'rpc' | 'rpc-ui'; env?: NodeJS.ProcessEnv; onFrame: (frame: Frame) => void; onExit: (error: Error) => void }) {
     if (!existsSync(options.cwd)) throw new Error(`Project folder not found: ${options.cwd}`);
     this.#onExit = options.onExit;
     this.#ready.promise.catch(() => {}); // `start` reports it; stopping before then must not crash.
-    this.#child = spawn(options.omp, ['--mode', 'rpc-ui', ...options.args], {
+    this.#child = spawn(options.omp, ['--mode', options.mode ?? 'rpc-ui', ...options.args], {
       cwd: options.cwd,
+      env: options.env,
       windowsHide: true,
       // Its own process group, which `kill` ends whole. Windows has `taskkill /T` for that.
       detached: process.platform !== 'win32',
@@ -247,10 +248,11 @@ const WORKER_BUILTINS = new Set(
   'usage context stats tools jobs todo session model effort slow fast advisor sampling dirs retry switch skillful extended-context export trace dump changelog rename reload'.split(' '),
 );
 
-/** omp offers these only as RPC calls, so it does not list them. */
+/** RPC commands not listed by omp. */
 const RPC_COMMANDS: CommandInfo[] = [
   { name: 'clear', description: 'Clear the conversation and keep the session', source: 'builtin', worker: false },
   { name: 'btw', description: 'Ask a side question that stays out of the conversation', source: 'builtin', input: { hint: '<question>' }, worker: false },
+  { name: 'isolated', description: 'Start an isolated worker', source: 'builtin', input: { hint: '<task>' }, worker: false },
 ];
 
 export function toCommands(raw: RawCommand[]): CommandInfo[] {

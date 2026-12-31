@@ -24,6 +24,16 @@ test("before the project's commands are loaded, Arkride's own decide", () => {
   assert.deepEqual(routeCommand('/toString', undefined), { kind: 'omp' });
 });
 
+test('Isolated dispatch stays local before discovery and when a project claims the command', () => {
+  const commands = toCommands([{ name: 'isolated', source: 'file' }]);
+  for (const catalog of [undefined, commands]) {
+    assert.deepEqual(routeCommand(' /ISOlated inspect\nfiles', catalog), { kind: 'arkride', name: 'isolated', args: 'inspect\nfiles' });
+    assert.deepEqual(routeCommand('/isolated:11111111-1111-4111-8111-111111111111 inspect', catalog), { kind: 'arkride', name: 'isolated', args: 'inspect' });
+    assert.deepEqual(routeCommand('/isolated', catalog), { kind: 'arkride', name: 'isolated', args: '' });
+    assert.deepEqual(routeCommand('/isolated-other task', catalog), { kind: 'omp' });
+  }
+});
+
 test("omp's own command of the same name or alias replaces Arkride's", () => {
   const commands = toCommands([
     { name: 'fork', source: 'file' },

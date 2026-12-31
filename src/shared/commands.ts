@@ -5,7 +5,9 @@ export const TERMINAL_COMMANDS = ['settings', 'agents', 'extensions', 'skills', 
 export type TerminalCommand = (typeof TERMINAL_COMMANDS)[number];
 
 /** Commands Arkride answers itself. */
-export type ArkrideCommand = 'new' | 'resume' | 'delete' | 'fork' | 'copy' | 'open' | 'queue' | 'hotkeys' | 'exit' | 'advisor-configure';
+export type ArkrideCommand = 'new' | 'resume' | 'delete' | 'fork' | 'copy' | 'open' | 'queue' | 'hotkeys' | 'exit' | 'advisor-configure' | 'isolated';
+
+export const isolatedCommand = /^\/isolated(?::(\S*))?(?=\s|$)/i;
 
 const own = (name: ArkrideCommand, description: string, extra?: Partial<CommandInfo>): CommandInfo => ({
   name,
@@ -72,6 +74,7 @@ export const UNAVAILABLE: Record<string, string> = {
 
 /** Whether a message can carry files and pictures: plain text, a skill, or a command that hands its arguments to the model. */
 export function takesAttachments(text: string, commands: CommandInfo[]): boolean {
+  if (isolatedCommand.test(text.trimStart())) return false;
   const word = /^\/(\S+)/.exec(text)?.[1];
   if (word === undefined) return true;
   // A listed name can hold a colon; else the name ends at one, as in omp.
@@ -90,6 +93,9 @@ export type Route = { kind: 'omp' } | { kind: 'arkride'; name: ArkrideCommand; a
 
 /** `commands` is the project's list, or undefined before it is loaded (then LOCAL_COMMANDS decides). */
 export function routeCommand(text: string, commands: CommandInfo[] | undefined): Route {
+  // This dispatch is reserved even if a project command claims the same name.
+  const isolated = isolatedCommand.exec(text.trimStart());
+  if (isolated) return { kind: 'arkride', name: 'isolated', args: isolated.input.slice(isolated[0].length).trim() };
   // As in omp, the name ends at whitespace or a colon.
   const match = /^\/([^\s:]+)(?:[\s:]+|$)/.exec(text);
   if (!match) return { kind: 'omp' };

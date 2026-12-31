@@ -170,6 +170,7 @@ export interface Pane {
   projectId: string;
   /** Absent on the new-session screen. */
   sessionId?: string;
+  worker?: boolean;
   items: Item[];
   /** Passes the message to the pane's agent. */
   send: (text: string, images: ImageAttachment[], queue: boolean) => Promise<unknown>;
@@ -191,7 +192,7 @@ function lastLink(items: Item[]) {
   }
 }
 
-async function runCommand(name: ArkrideCommand, args: string, { projectId, sessionId, items, send }: Pane, images: ImageAttachment[]) {
+async function runCommand(name: Exclude<ArkrideCommand, 'isolated'>, args: string, { projectId, sessionId, items, send }: Pane, images: ImageAttachment[]) {
   switch (name) {
     case 'new':
       return openProject(projectId);
@@ -239,6 +240,13 @@ export function sendMessage(pane: Pane, text: string, images: ImageAttachment[],
     case 'terminal':
       return call('openOmp', pane.projectId, route.name);
     case 'arkride':
+      if (route.name === 'isolated') {
+        if (pane.worker) return refuse('Use /isolated in the main message box');
+        if (queue) return refuse("/isolated can't be queued");
+        if (images.length) return refuse('/isolated takes text only');
+        if (!route.args) return refuse('Write the task after /isolated');
+        return pane.send(text, images, false);
+      }
       return runCommand(route.name, route.args, pane, images);
   }
 }

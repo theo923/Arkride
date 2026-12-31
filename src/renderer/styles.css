@@ -440,10 +440,10 @@
 .markdown blockquote { margin-inline: 0; padding-left: 12px; color: var(--muted); border-left: 1px solid var(--line); }
 .markdown img { max-width: 100%; height: auto; }
 .local-image { cursor: zoom-in; border-radius: 4px; }
-.image-missing { font: .9em var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.image-missing { display: block; font: .9em var(--mono); color: var(--md-yellow); overflow-wrap: anywhere; }
 /* Equal columns, so a before and an after sit side by side at one scale. */
-.markdown table:has(.local-image) { display: table; width: 100%; table-layout: fixed; }
-.markdown table:has(.local-image) :is(th, td) { padding: 8px; vertical-align: top; }
+.markdown table:has(.local-image, .image-missing) { display: table; width: 100%; table-layout: fixed; }
+.markdown table:has(.local-image, .image-missing) :is(th, td) { padding: 8px; vertical-align: top; }
 .lightbox { max-width: 96vw; max-height: 96vh; padding: 0; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; cursor: zoom-out; }
 .lightbox::backdrop { background: rgb(0 0 0 / .8); }
 .lightbox img { display: block; max-width: calc(96vw - 2px); max-height: calc(96vh - 2px); }
@@ -552,6 +552,8 @@
 .request { display: grid; gap: 10px; padding: 12px 14px; border: 1px solid var(--warn); border-radius: 8px; }
 .request-title { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 600; max-height: 240px; overflow-y: auto; }
 .request form { display: grid; gap: 10px; }
+.change-preview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; max-height: 30vh; overflow: auto; }
+.change-preview pre { margin: 0; padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--raised); user-select: text; }
 .options { display: grid; gap: 6px; justify-items: start; }
 .options button { white-space: normal; text-align: left; }
 .ask-form fieldset { margin: 0; padding: 0; border: 0; display: grid; gap: 6px; }
@@ -645,6 +647,8 @@
 .no-workers + .row { margin-top: 4px; }
 .default-model { margin-top: 8px; }
 .picker-limit { display: grid; gap: 4px; margin: 4px 0; padding: 6px 8px 8px; border-block: 1px solid var(--line); }
+.model-popover:has(.picker-isolated) { max-height: 100%; overflow-y: auto; }
+.picker-isolated { display: grid; justify-items: start; gap: 4px; padding: 4px 8px 8px; }
 /* Providers beside the chosen one's models, each scrolling by itself. */
 .model-panes { display: grid; grid-template-columns: 200px minmax(0, 1fr); margin-top: 8px; border-top: 1px solid var(--line); }
 .model-list { height: min(300px, 40vh); padding-top: 4px; overflow-y: auto; overscroll-behavior: contain; }

@@ -1,7 +1,8 @@
 import { writeFileSync } from 'node:fs';
+import { ISOLATED_PROVIDER } from '../shared/isolated.ts';
 import { MAX_WORKERS } from '../shared/limits.ts';
 import { SANDBOX_TOOL, SANDBOX_TOOLS } from './networkSandbox.ts';
-import { RELAY_PREFIX, TEST_COST, TOOL_USE } from './prompt.ts';
+import { ISOLATED_TOOL, RELAY_PREFIX, TEST_COST, TOOL_USE } from './prompt.ts';
 
 /**
  * An omp extension that holds the orchestrator to its worker budget, `MAX_WORKERS` new ones for each message of the
@@ -59,6 +60,10 @@ function omittedTools(agent) {
     case 'security-reviewer': return ['edit', 'ast_edit', 'write', 'eval', 'bash'];
     default: return [];
   }
+}
+
+function restrictedWorker(name, agent) {
+  return name === '${ISOLATED_TOOL.name}' && (!${browser} || agent.kind !== 'main');
 }
 
 function webTool(name, agent) {
@@ -150,7 +155,7 @@ export default function (pi) {
     // Keep omp's narrower permissions, host tools and custom agents intact.
     const omit = omittedTools(ctx.agent);
     const active = pi.getActiveTools();
-    const keep = active.filter(name => !omit.includes(name) && !outsideSandbox(name, ctx.agent) && !webTool(name, ctx.agent));
+    const keep = active.filter(name => !omit.includes(name) && !restrictedWorker(name, ctx.agent) && !outsideSandbox(name, ctx.agent) && !webTool(name, ctx.agent));
     if (keep.length !== active.length) await pi.setActiveTools(keep);
   });
   pi.on('before_agent_start', ({ systemPrompt, prompt, reason }, ctx) => {
@@ -175,6 +180,7 @@ export default function (pi) {
     if (!text.startsWith(${JSON.stringify(RELAY_PREFIX)}) && !text.startsWith('/')) spawned = 0;
   });
   pi.on('tool_call', ({ toolName, input }, ctx) => {
+    if (restrictedWorker(toolName, ctx.agent)) return { block: true, reason: 'Only the orchestrator may start an isolated worker.' };
     if (outsideSandbox(toolName, ctx.agent, input, ctx.cwd)) {
       return { block: true, reason: 'Network sandbox: use relative project files (no links or configuration directories), or ask the main agent to run sandbox_command.' };
     }
@@ -194,6 +200,7 @@ export default function (pi) {
     }
   });
   pi.on('before_subagent_spawn', ({ agent, patterns }) => {
+    if (patterns.some(pattern => ${ISOLATED_PROVIDER}.test(pattern))) return { block: true, reason: 'Isolated providers are not native worker models.' };
     if (spawned >= ${MAX_WORKERS}) {
       return { block: true, reason: 'This task has used its ${MAX_WORKERS} new workers. Send the work to an existing one with write agent://<id>.' };
     }

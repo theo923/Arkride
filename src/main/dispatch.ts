@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ISOLATED_PROVIDER } from '../shared/isolated.ts';
+import { isolatedCommand } from '../shared/commands.ts';
 import type { AgentSnapshot, AppSnapshot, Assignment, ModelChoice, SessionInfo } from '../shared/types.ts';
 
 interface Task {
@@ -66,6 +68,7 @@ function model(value: ModelChoice) {
   validate(
     value &&
       typeof value.model === 'string' &&
+      !ISOLATED_PROVIDER.test(value.model) &&
       typeof value.thinking === 'string' &&
       value.model.length <= 300 &&
       /^(?:[^\s/\x00-][^\s/\x00]*\/[^\s\x00]+)?$/.test(value.model) &&
@@ -82,6 +85,7 @@ function task(app: AppSnapshot, projectId: string, assignment: Assignment, promp
     'Select an existing project',
   );
   validate(typeof prompt === 'string' && prompt.trim() && prompt.length <= 100_000, 'Enter a task of up to 100,000 characters');
+  validate(!isolatedCommand.test(prompt.trimStart()), 'Send /isolated directly from the main composer.');
   validate([0, 1, 2].includes(priority), 'Invalid priority');
   const modes = ['always-ask', 'write', 'yolo'];
   validate(

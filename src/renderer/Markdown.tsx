@@ -3,12 +3,11 @@ import katex from 'katex';
 import { Marked, type Tokens } from 'marked';
 import type { Mermaid } from 'mermaid';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { escapeHtml as escape, imageRenderer, replyKey } from '../shared/markdownImages.ts';
 import { BLOCK_LANGS } from '../shared/suggestions.ts';
 import hljs from './highlight.ts';
 import { isLocalLink } from './localLink.ts';
 import { call, set, useStore } from './store.ts';
-
-const escape = (text: string) => text.replace(/[&<>"]/g, char => (char === '&' ? '&amp;' : char === '<' ? '&lt;' : char === '>' ? '&gt;' : '&quot;'));
 
 // MathML needs no KaTeX stylesheet or fonts.
 function math(token: Tokens.Generic) {
@@ -72,12 +71,7 @@ const marked = new Marked({
     paragraph({ tokens }) {
       return tokens.length === 1 && tokens[0]!.type === 'strong' ? `<p class="lead">${this.parser.parseInline(tokens)}</p>\n` : false;
     },
-    // A file on disk: the page may not load it itself, so the main process reads it once it is in the page.
-    image({ href, text }) {
-      // `//host/share` is a network folder: the page's policy loads no web picture anyway.
-      if (/^(?!file:)[a-z][\w+.-]+:/i.test(href)) return false;
-      return `<img class="local-image" data-path="${escape(filePath(href))}" alt="${escape(text)}" tabindex="0" role="button">`;
-    },
+    ...imageRenderer,
     code({ text, lang }) {
       const language = lang?.match(/^\S*/)![0] ?? '';
       // Arkride shows these itself.
@@ -98,36 +92,32 @@ const marked = new Marked({
   },
 });
 
-function filePath(href: string) {
-  const path = href.replace(/^file:\/\/\/?/i, '');
-  try {
-    return decodeURIComponent(path);
-  } catch {
-    return path; // A literal `%` in a file name.
-  }
-}
-
-/** Loads the pictures under `root`; one that cannot be read gives way to its path. */
-function showImages(root: HTMLElement, sessionId: string, read: Map<string, string>) {
-  for (const image of root.querySelectorAll<HTMLImageElement>('img.local-image:not([src])')) {
+function showImages(root: HTMLElement, sessionId: string, key: string | undefined, reads: Map<string, Promise<string>>) {
+  let stale = false;
+  for (const image of root.querySelectorAll<HTMLImageElement>('img.local-image[data-path]:not([src])')) {
     const path = image.dataset.path!;
-    const known = read.get(path);
-    if (known) image.src = known;
-    else {
-      window.arkride.call('readImage', sessionId, path).then(
-        url => {
-          read.set(path, url);
-          image.src = url;
-        },
-        () => {
-          const missing = document.createElement('span');
-          missing.className = 'image-missing';
-          missing.textContent = path;
-          image.replaceWith(missing);
-        },
-      );
+    const fail = () => {
+      if (stale) return;
+      reads.delete(path);
+      const missing = document.createElement('span');
+      missing.className = 'image-missing';
+      missing.textContent = `Could not load screenshot: ${path}`;
+      image.replaceWith(missing);
+    };
+    let read = reads.get(path);
+    if (!read) {
+      read = window.arkride.call('readImage', sessionId, path, key);
+      reads.set(path, read);
     }
+    void read.then(url => {
+      if (stale) return;
+      image.onerror = fail;
+      image.src = url;
+    }, fail);
   }
+  return () => {
+    stale = true;
+  };
 }
 
 function enlarge(target: EventTarget) {
@@ -198,12 +188,16 @@ async function draw(source: string) {
 const LIVE_RENDER_MS = 200;
 
 /** `text`, but while it is live a newer one only every `LIVE_RENDER_MS`: parsing it all on each patch is costly. */
-function usePaced(text: string, live?: boolean) {
+function usePaced(text: string, live: boolean | undefined, sessionId: string | null) {
   const [held, setHeld] = useState(text);
+  const [owner, setOwner] = useState(sessionId);
   const latest = useRef(text);
   const timer = useRef<number>(undefined);
   latest.current = text;
-  if (!live && held !== text) setHeld(text);
+  if (owner !== sessionId) {
+    setOwner(sessionId);
+    setHeld(text);
+  } else if (!live && held !== text) setHeld(text);
   const stop = () => {
     clearTimeout(timer.current);
     timer.current = undefined;
@@ -226,15 +220,16 @@ function usePaced(text: string, live?: boolean) {
 export const Markdown = memo(function Markdown({ text, live }: { text: string; live?: boolean }) {
   const root = useRef<HTMLDivElement>(null);
   const sessionId = useStore(state => state.sessionId);
-  /** Pictures already read, so streaming text does not fetch them on every patch. */
-  const read = useRef(new Map<string, string>());
   // The same object until the text changes, or React would rewrite the HTML and drop the diagrams.
-  const shown = usePaced(text, live);
+  const shown = usePaced(text, live, sessionId);
   const html = useMemo(() => ({ __html: toHtml(shown) }), [shown]);
-  // Before paint, so a picture already read does not blink.
+  // Reuse pending reads across streaming patches, but always persist the settled reply.
+  const pictures = html.__html.includes('local-image');
+  const key = useMemo(() => (pictures && !live ? replyKey(shown) : undefined), [pictures, live, shown]);
+  const scope = useMemo(() => (pictures && sessionId ? { sessionId, key, reads: new Map<string, Promise<string>>() } : undefined), [pictures, sessionId, key]);
   useLayoutEffect(() => {
-    if (sessionId) showImages(root.current!, sessionId, read.current);
-  }, [html, sessionId]);
+    if (scope) return showImages(root.current!, scope.sessionId, scope.key, scope.reads);
+  }, [html, scope]);
   useEffect(() => {
     if (live) return;
     let stale = false;
@@ -250,9 +245,10 @@ export const Markdown = memo(function Markdown({ text, live }: { text: string; l
     return () => {
       stale = true;
     };
-  }, [html, live]);
+  }, [html, live, sessionId, key]);
   return (
     <div
+      key={`${sessionId}:${key}`}
       className="markdown"
       ref={root}
       onClick={event => {

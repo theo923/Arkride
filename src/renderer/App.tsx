@@ -1,6 +1,7 @@
 import { type CSSProperties, memo, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import logo from '../../build/icon.png?inline';
+import { ISOLATED_PROVIDER, hasIsolated } from '../shared/isolated.ts';
 import type {
   AgentMeta,
   AgentSnapshot,
@@ -150,7 +151,11 @@ function watchNarrow(listener: () => void) {
 const NO_COMMANDS: CommandInfo[] = [];
 
 /** The current project's commands; none until omp has listed them. */
-const useCommands = () => useStore(state => state.commands[state.projectId ?? '']) ?? NO_COMMANDS;
+function useCommands() {
+  const commands = useStore(state => state.commands[state.projectId ?? '']) ?? NO_COMMANDS;
+  const approved = useStore(state => state.app!.isolatedProviders?.some(profile => profile.projectId === state.projectId));
+  return approved ? commands : commands.filter(command => command.name !== 'isolated');
+}
 
 /** Removal stops the worker and the ones it started, so ask while any of them works. */
 async function removeWorker(session: SessionSnapshot, id: string) {
@@ -1001,6 +1006,18 @@ function Orchestrator({ info, session }: { info: SessionInfo; session: SessionSn
   const commands = useCommands();
   const now = useNow(isActive(meta.status));
   const active = isActive(meta.status);
+  const privatePlanner = ISOLATED_PROVIDER.test(info.planner.model);
+  const [switchingPlanner, setSwitchingPlanner] = useState(false);
+  const assign = async ({ planner, workers, workersOff, routing }: Assignment) => {
+    // Block sends while switching into, out of or between isolated planners.
+    const switching = info.planner.model !== planner.model && (privatePlanner || ISOLATED_PROVIDER.test(planner.model));
+    if (switching) setSwitchingPlanner(true);
+    try {
+      await call('assign', info.id, planner, workers, workersOff, routing);
+    } finally {
+      if (switching) setSwitchingPlanner(false);
+    }
+  };
   const busy = workers.filter(worker => isActive(worker.meta.status));
   const { resumeAt } = meta;
   // Only once the orchestrator is done: before that the ideas are of an earlier reply.
@@ -1064,21 +1081,39 @@ function Orchestrator({ info, session }: { info: SessionInfo; session: SessionSn
           key={info.id}
           draftKey={info.id}
           autoFocus
-          disabled={info.mergingFiles}
-          placeholder={info.mergingFiles ? 'Merging files…' : resumeAt ? 'Send a message to try again now' : active ? 'Add to what it is doing' : 'Tell the orchestrator what to do next'}
+          disabled={switchingPlanner || info.mergingFiles || (privatePlanner && info.running)}
+          placeholder={
+            privatePlanner
+              ? 'Start a fresh isolated task (text only)'
+              : info.mergingFiles
+                ? 'Merging files…'
+                : resumeAt
+                  ? 'Send a message to try again now'
+                  : active
+                    ? 'Add to what it is doing'
+                    : 'Tell the orchestrator what to do next'
+          }
           sendLabel="Send"
-          commands={commands}
-          usesTabs
-          active={active}
+          textOnly={privatePlanner}
+          commands={privatePlanner ? undefined : commands}
+          usesTabs={!privatePlanner}
+          active={!privatePlanner && active}
           queued={session.queued}
           onUnqueue={message => call('unqueue', info.id, null, message)}
           onSend={(text, images, queue) =>
-            sendMessage({ projectId: info.projectId, sessionId: info.id, items, send: (message, attached, later) => call('prompt', info.id, message, attached, later) }, text, images, queue)
+            privatePlanner
+              ? call('prompt', info.id, text, [], false)
+              : sendMessage({ projectId: info.projectId, sessionId: info.id, items, send: (message, attached, later) => call('prompt', info.id, message, attached, later) }, text, images, queue)
           }
           onStop={meta.status === 'running' || resumeAt ? () => void call('abort', info.id) : undefined}
-          suggestions={suggestions}
+          suggestions={privatePlanner ? undefined : suggestions}
         >
-          <SessionModels assignment={info} onChange={({ planner, workers, workersOff, routing }) => void call('assign', info.id, planner, workers, workersOff, routing)} />
+          <SessionModels
+            running={info.running}
+            projectId={info.isolated || info.mergeSources || info.mergingFiles ? undefined : info.projectId}
+            assignment={info}
+            onChange={next => void assign(next)}
+          />
         </Composer>
         <StatusLine session={session} isolated={info.hasCopy} />
       </div>
@@ -1094,7 +1129,7 @@ function SwitchModel({ sessionId, meta }: { sessionId: string; meta: AgentMeta }
   const quota = useStore(state => state.quota);
   const [picked, setPicked] = useState('');
   const [pending, setPending] = useState(false);
-  const choices = models && workerChoices(session?.workers ?? [], meta.model, models, quota ?? undefined, session?.routing?.disabledAccounts);
+  const choices = models && workerChoices(session?.workers.filter(choice => !ISOLATED_PROVIDER.test(choice.model)) ?? [], meta.model, models, quota ?? undefined, session?.routing?.disabledAccounts);
   const model = choices?.find(choice => choice.model === picked)?.model ?? choices?.[0]?.model;
   // A working one is in omp's backoff, which a new model does not cut short.
   const active = isActive(meta.status);
@@ -1167,7 +1202,7 @@ function Worker({ session, agent, workers, solo }: WorkerProps) {
   };
   // Its text stays plain for Open WebUI.
   const send = (text: string, images: ImageAttachment[], queue: boolean) =>
-    meta.kind === 'omp' ? sendMessage({ projectId, sessionId, items, send: pass }, text, images, queue) : pass(text, images, queue);
+    meta.kind === 'omp' ? sendMessage({ projectId, sessionId, worker: true, items, send: pass }, text, images, queue) : pass(text, images, queue);
   const parent = parentOf(meta.id);
   const back = parent ? `Back to ${workerPath(parent)}` : 'All workers';
   const active = isActive(meta.status);
@@ -1240,33 +1275,35 @@ function Worker({ session, agent, workers, solo }: WorkerProps) {
         running={meta.status === 'running'}
         onDecide={meta.kind === 'webui' ? (callId, approve) => void call('decide', sessionId, meta.id, callId, approve) : undefined}
       />
-      <div className="dock">
-        {meta.kind === 'omp' && meta.rateLimited && !off && !info?.mergingFiles && <SwitchModel sessionId={sessionId} meta={meta} />}
-        <Composer
-          key={pinKey(sessionId, meta.id)}
-          draftKey={pinKey(sessionId, meta.id)}
-          autoFocus={solo}
-          disabled={!canMessage || info?.mergingFiles}
-          placeholder={
-            meta.kind === 'webui'
-              ? canMessage
-                ? 'Ask a follow-up. The orchestrator will not see it'
-                : 'Wait for the answer first'
-              : active
-                ? `Tell ${name} what to change`
-                : off
-                  ? 'Workers are off in this session'
-                  : `Send ${name} back to work`
-          }
-          sendLabel={`Send to ${workerPath(meta.id)}`}
-          commands={workerCommands(commands, meta)}
-          webui={meta.kind === 'webui'}
-          active={meta.kind === 'omp' && active}
-          queued={meta.queued?.map(text => ({ text, queue: 'followUp' as const }))}
-          onUnqueue={message => call('unqueue', sessionId, meta.id, message)}
-          onSend={send}
-        />
-      </div>
+      {meta.kind !== 'isolated' && (
+        <div className="dock">
+          {meta.kind === 'omp' && meta.rateLimited && !off && !info?.mergingFiles && <SwitchModel sessionId={sessionId} meta={meta} />}
+          <Composer
+            key={pinKey(sessionId, meta.id)}
+            draftKey={pinKey(sessionId, meta.id)}
+            autoFocus={solo}
+            disabled={!canMessage || info?.mergingFiles}
+            placeholder={
+              meta.kind === 'webui'
+                ? canMessage
+                  ? 'Ask a follow-up. The orchestrator will not see it'
+                  : 'Wait for the answer first'
+                : active
+                  ? `Tell ${name} what to change`
+                  : off
+                    ? 'Workers are off in this session'
+                    : `Send ${name} back to work`
+            }
+            sendLabel={`Send to ${workerPath(meta.id)}`}
+            commands={workerCommands(commands, meta)}
+            webui={meta.kind === 'webui'}
+            active={meta.kind === 'omp' && active}
+            queued={meta.queued?.map(text => ({ text, queue: 'followUp' as const }))}
+            onUnqueue={message => call('unqueue', sessionId, meta.id, message)}
+            onSend={send}
+          />
+        </div>
+      )}
     </article>
   );
 }
@@ -1304,6 +1341,8 @@ function NewSession({ project }: { project: Project }) {
   const [assignment, setAssignment] = useState<Assignment>(() => applyModelSettings(settings.defaults, settings));
   /** Follows Settings until it is switched here, for this session only. */
   const [switched, setSwitched] = useState<boolean>();
+  const selectedIsolated = hasIsolated(assignment);
+  const privatePlanner = ISOLATED_PROVIDER.test(assignment.planner.model);
   const isolated = switched ?? !!settings.defaults.isolated;
   // There is nothing to clear, ask about or act on yet.
   const commands = useCommands().filter(command => !NEEDS_SESSION.includes(command.name));
@@ -1331,17 +1370,18 @@ function NewSession({ project }: { project: Project }) {
         key={project.id}
         draftKey={project.id}
         autoFocus
-        placeholder="Describe the outcome"
+        placeholder={privatePlanner ? 'Start a fresh isolated task (text only)' : 'Describe the outcome'}
         sendLabel="Start session"
-        commands={commands}
-        usesTabs
+        textOnly={privatePlanner}
+        commands={privatePlanner ? undefined : commands}
+        usesTabs={!privatePlanner}
         disabled={creating}
-        onSend={send}
-        suggestions={latest?.suggestions}
+        onSend={privatePlanner ? create : send}
+        suggestions={privatePlanner ? undefined : latest?.suggestions}
         suggestionsBelow
-        note={assignment.approval !== 'yolo' && !assignment.workersOff && <p className="faint">This covers the orchestrator. omp workers always run without asking.</p>}
+        note={!privatePlanner && assignment.approval !== 'yolo' && !assignment.workersOff && <p className="faint">This covers the orchestrator. omp workers always run without asking.</p>}
       >
-        <SessionModels assignment={assignment} onChange={setAssignment} />
+        <SessionModels projectId={project.id} assignment={{ ...assignment, isolated }} onChange={setAssignment} />
         <select aria-label="Orchestrator permissions" value={assignment.approval} onChange={event => setAssignment({ ...assignment, approval: event.target.value as Approval })}>
           {APPROVALS.map(([value, label]) => (
             <option key={value} value={value}>
@@ -1355,11 +1395,13 @@ function NewSession({ project }: { project: Project }) {
           role="switch"
           aria-label="Isolated copy"
           aria-checked={isolated}
-          disabled={creating}
+          disabled={creating || selectedIsolated}
           title={
-            isolated
-              ? 'Isolated copy on. Changes reach the project only when you finalize. Git-ignored files and submodules are not copied, and agents can still push.'
-              : `Isolated copy off. Changes go directly to ${project.path}`
+            selectedIsolated
+              ? 'Remove isolated providers from Orchestrator and Workers to use an isolated copy.'
+              : isolated
+                ? 'Isolated copy on. Changes reach the project only when you finalize. Git-ignored files and submodules are not copied, and agents can still push.'
+                : `Isolated copy off. Changes go directly to ${project.path}`
           }
           onClick={() => setSwitched(!isolated)}
         >

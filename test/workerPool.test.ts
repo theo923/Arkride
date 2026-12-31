@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
+import { isolatedModel } from '../src/shared/isolated.ts';
 import { clampWorkers, workerCap } from '../src/shared/limits.ts';
-import { orchestratorPrompt, relayPrompt } from '../src/main/prompt.ts';
+import { ISOLATED_TOOL, orchestratorPrompt, relayPrompt } from '../src/main/prompt.ts';
 import { workerPoolArgs } from '../src/main/workerPool.ts';
 import { migrateWorkers } from '../src/main/migrate.ts';
 import { loadHistory } from '../src/main/history.ts';
@@ -336,6 +337,22 @@ test('a chosen number of workers is the target and the ceiling, while auto leave
   );
 });
 
+test('isolated delegation selects services rather than limiting workers to one per service', () => {
+  const prompt = (isolatedCount: number) => orchestratorPrompt({ hasAssistant: false, pool: [], asks: true, maxWorkers: 3, isolatedCount });
+  assert.deepEqual(Object.keys(ISOLATED_TOOL.parameters.properties), ['providerIndex', 'task']);
+  assert.deepEqual(ISOLATED_TOOL.parameters.required, ['task']);
+  assert.equal(ISOLATED_TOOL.parameters.properties.providerIndex.minimum, 1);
+  assert.match(prompt(1), /single selected isolated service is used automatically; omit `providerIndex`/);
+  assert.match(prompt(2), /`providerIndex` \(1 through 2, in isolated selection order\)/);
+  assert.match(prompt(2), /Never fall back to another service/);
+  assert.match(prompt(1), /Reuse the same selected service for independent tasks concurrently, with at most 3 workers at work at once/);
+  const isolatedOnly = orchestratorPrompt({ hasAssistant: false, pool: [], asks: true, maxWorkers: 'auto', isolatedCount: 1, isolatedOnly: true });
+  assert.match(isolatedOnly, /with at most 3 workers at work at once/);
+  assert.match(prompt(1), /do not relaunch the same task on the same service during this user turn/);
+  assert.match(prompt(1), /You get status only/);
+  assert.doesNotMatch(prompt(0), /## Isolated worker/);
+});
+
 test('role filters only remove active tools, preserving host tools, custom agents and narrower permissions', async t => {
   const folder = await mkdtemp(join(tmpdir(), 'arkride-'));
   t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 10 }));
@@ -368,7 +385,7 @@ test('role filters only remove active tools, preserving host tools, custom agent
   for (const role of ['task', 'custom', 'advisor']) assert.deepEqual(await filter(role), [...common, 'write', 'edit', 'ast_edit', 'bash', 'eval']);
 });
 
-test('only the desktop main agent can use browser_tab, even if web tools appear after startup', async t => {
+test('only the desktop main agent can use browser_tab or isolated_worker, even after startup', async t => {
   const folder = await mkdtemp(join(tmpdir(), 'arkride-'));
   t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 10 }));
   const alternatives = [
@@ -388,7 +405,7 @@ test('only the desktop main agent can use browser_tab, even if web tools appear 
     // Each mode loads its own extension generated in the temporary folder.
     const { default: extension } = await import(pathToFileURL(file).href);
     const handlers: Record<string, (event: object, ctx: object) => { block: boolean; reason: string } | undefined> = {};
-    let active = ['read', 'edit', 'eval', 'browser_tab', ...alternatives];
+    let active = ['read', 'edit', 'eval', 'browser_tab', 'isolated_worker', ...alternatives];
     extension({
       on: (name: string, handler: (typeof handlers)[string]) => (handlers[name] = handler),
       getActiveTools: () => active,
@@ -398,7 +415,8 @@ test('only the desktop main agent can use browser_tab, even if web tools appear 
     await handlers.session_start!({}, ctx);
     const call = (toolName: string, input: object) => handlers.tool_call!({ toolName, input }, ctx);
     const relay = mode === 'team' || mode === 'solo';
-    assert.deepEqual(active, ['read', ...(mode === 'solo' || mode === 'worker' ? ['edit', 'eval'] : []), ...(relay ? ['browser_tab'] : [])]);
+    assert.deepEqual(active, ['read', ...(mode === 'solo' || mode === 'worker' ? ['edit', 'eval'] : []), ...(relay ? ['browser_tab', 'isolated_worker'] : [])]);
+    assert.equal(call('isolated_worker', { task: 'review' })?.block, relay ? undefined : true);
     assert.equal(call('browser_tab', { action: 'list' })?.block, relay ? undefined : true);
     for (const tool of alternatives) assert.equal(call(tool, {})?.block, true, tool);
     assert.equal(call('mcp__custom__load', { source: { images: ['https://example.org/image.jpg'] } })?.block, true);
@@ -628,6 +646,8 @@ test('one user message starts at most five workers, over any number of task call
     const spawn = (patterns = ['c/other'], agent = 'task') => handlers.before_subagent_spawn!({ agent, patterns });
 
     input('Do it');
+    assert.equal(spawn([isolatedModel('11111111-1111-4111-8111-111111111111')])?.block, true);
+    assert.equal(spawn(['a/one', 'isolated/other'], 'reviewer')?.block, true);
     assert.equal(spawn()?.model, pool[0]);
     assert.equal(spawn(['b/two:low'])?.block, undefined);
     assert.equal(spawn(['c/other'], 'reviewer'), undefined);

@@ -9,6 +9,7 @@ import type { McpScope, McpServer, McpServerInput, McpTransport } from '../share
 export interface McpFiles {
   user: string;
   project?: string;
+  isolated?: boolean;
 }
 
 /** One server as written; fields Arkride does not know are kept. */
@@ -48,11 +49,43 @@ export const userMcpFile = () => join(agentDir(), 'mcp.json');
 
 export const projectMcpFile = (project: string) => join(project, '.omp', 'mcp.json');
 
-function read(file: string): McpFile {
+function validateIsolated(data: McpFile) {
+  const invalid = new Error('Invalid isolated MCP configuration');
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw invalid;
+  for (const list of [data.enabledServers, data.disabledServers]) {
+    if (list !== undefined && (!Array.isArray(list) || list.some(name => typeof name !== 'string'))) throw invalid;
+  }
+  if (data.mcpServers === undefined) return;
+  if (!data.mcpServers || typeof data.mcpServers !== 'object' || Array.isArray(data.mcpServers)) throw invalid;
+  const names = new Set<string>();
+  for (const [name, entry] of Object.entries(data.mcpServers)) {
+    const key = name.toLowerCase();
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) || names.has(key)) {
+      throw new Error('Use distinct isolated server names starting with a letter, up to 64 letters, digits or underscores');
+    }
+    names.add(key);
+    if (!entry || typeof entry !== 'object' || (entry.enabled !== undefined && typeof entry.enabled !== 'boolean')) throw invalid;
+    const { type, command, url, args, cwd, env, headers } = entry;
+    if (type !== undefined && !['stdio', 'http', 'sse'].includes(type)) throw invalid;
+    const local = type ? type === 'stdio' : command !== undefined;
+    const target = local ? command : url;
+    if (typeof target !== 'string' || !target.trim() || (local ? url : command) !== undefined) throw invalid;
+    if (args !== undefined && (!Array.isArray(args) || args.some(arg => typeof arg !== 'string'))) throw invalid;
+    if (cwd !== undefined && typeof cwd !== 'string') throw invalid;
+    for (const map of [env, headers]) {
+      if (map !== undefined && (!map || typeof map !== 'object' || Array.isArray(map) || Object.values(map).some(value => typeof value !== 'string'))) throw invalid;
+    }
+  }
+}
+
+function read(file: string, isolated = false): McpFile {
   if (!existsSync(file)) return {};
   try {
-    return JSON.parse(readFileSync(file, 'utf8')) as McpFile;
+    const data = JSON.parse(readFileSync(file, 'utf8')) as McpFile;
+    if (isolated) validateIsolated(data);
+    return data;
   } catch (error) {
+    if (isolated) throw new Error('Could not read the isolated MCP configuration');
     throw new Error(`${file} could not be read: ${(error as Error).message}`);
   }
 }
@@ -65,6 +98,7 @@ function write(file: string, data: McpFile) {
 }
 
 function fileOf(files: McpFiles, scope: McpScope) {
+  if (files.isolated && (files.project !== undefined || scope !== 'user')) throw new Error('An isolated provider only accepts its own MCP profile');
   const file = files[scope];
   if (!file) throw new Error('Open a project to change its MCP servers');
   return file;
@@ -106,8 +140,15 @@ export function updateMcpArg(file: string, name: string, checked: McpLaunch, ind
 
 const without = (list: string[] | undefined, name: string) => list?.filter(entry => entry !== name);
 
+export function isolatedServers(files: McpFiles): string[] {
+  if (!files.isolated) throw new Error('An isolated provider requires an isolated MCP profile');
+  return listMcp(files)
+    .filter(server => server.enabled)
+    .map(server => server.name);
+}
+
 export function listMcp(files: McpFiles): McpServer[] {
-  const user = read(files.user);
+  const user = read(fileOf(files, 'user'), files.isolated);
   const denied = new Set(user.disabledServers);
   const allowed = new Set(user.enabledServers);
   const listed = (scope: McpScope, data: McpFile) =>
@@ -122,7 +163,7 @@ export function listMcp(files: McpFiles): McpServer[] {
       // Names only: the values stay here.
       envKeys: Object.keys(env ?? {}),
       headerKeys: Object.keys(headers ?? {}),
-      enabled: !denied.has(name) && (enabled !== false || allowed.has(name)),
+      enabled: !denied.has(name) && (files.isolated ? enabled === true : enabled !== false || allowed.has(name)),
     }));
   return [...listed('user', user), ...(files.project ? listed('project', read(files.project)) : [])];
 }
@@ -143,8 +184,9 @@ export function saveMcp(files: McpFiles, { name, scope, transport, command, args
   if (!NAME.test(name) || name.length > 100 || name === '__proto__') throw new Error('Use letters, numbers, spaces and _ . : - in a server name');
   if (transport === 'stdio' ? !command : !url) throw new Error(transport === 'stdio' ? 'A stdio server needs a command' : `An ${transport} server needs a URL`);
   const file = fileOf(files, scope);
-  const data = read(file);
-  const entry: Entry = { ...entryOf(data, name), type: transport };
+  const data = read(file, files.isolated);
+  const previous = entryOf(data, name);
+  const entry: Entry = { ...previous, type: transport };
   if (transport === 'stdio') {
     Object.assign(entry, { command, args, cwd: cwd || undefined, env: secrets(entry.env, env) });
     delete entry.url;
@@ -158,14 +200,27 @@ export function saveMcp(files: McpFiles, { name, scope, transport, command, args
   }
   if (entry.env && !Object.keys(entry.env).length) delete entry.env;
   if (entry.headers && !Object.keys(entry.headers).length) delete entry.headers;
-  write(file, { ...data, mcpServers: { ...data.mcpServers, [name]: entry } });
+  if (files.isolated) {
+    if (entry.cwd === undefined) delete entry.cwd;
+    if (entry.args === undefined) delete entry.args;
+    if (!isDeepStrictEqual(previous, entry)) entry.enabled = false;
+    data.enabledServers = without(data.enabledServers, name);
+  }
+  data.mcpServers = { ...data.mcpServers, [name]: entry };
+  if (files.isolated) validateIsolated(data);
+  write(file, data);
 }
 
 export function removeMcp(files: McpFiles, scope: McpScope, name: string) {
   const file = fileOf(files, scope);
-  const data = read(file);
+  const data = read(file, files.isolated);
   if (!entryOf(data, name)) return;
   delete data.mcpServers![name];
+  if (files.isolated) {
+    data.enabledServers = without(data.enabledServers, name);
+    data.disabledServers = without(data.disabledServers, name);
+    return write(file, data);
+  }
   write(file, data);
   // Drop the name from the user's lists, unless the other file still defines it.
   const other = scope === 'user' ? files.project : files.user;
@@ -177,10 +232,15 @@ export function removeMcp(files: McpFiles, scope: McpScope, name: string) {
 
 export function setMcpEnabled(files: McpFiles, scope: McpScope, name: string, enabled: boolean) {
   const file = fileOf(files, scope);
-  const data = read(file);
+  const data = read(file, files.isolated);
   const entry = entryOf(data, name);
   if (!entry) throw new Error(`There is no server called ${name}`);
   entry.enabled = enabled;
+  if (files.isolated) {
+    data.enabledServers = without(data.enabledServers, name);
+    if (enabled) data.disabledServers = without(data.disabledServers, name);
+    return write(file, data);
+  }
   write(file, data);
   // The user's lists outrank the entry: the one that says otherwise has to let go of the name.
   const user = read(files.user);

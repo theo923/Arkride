@@ -36,7 +36,9 @@ Tokens include fresh input, output and cache writes. Worker tokens are part of t
 
 ## Orchestrator and workers
 
-A fresh setup starts with **Ask before any change** and **No workers**. Updates leave saved choices unchanged. Check both settings before starting a session: approval prompts cover the orchestrator only. If you enable workers, **omp workers run without asking**, even with **Ask before any change** selected.
+A fresh setup starts with **Ask before any change** and **No workers**. Updates leave saved choices unchanged. Check both settings before starting a session: **omp workers run without asking**, even with **Ask before any change** selected. [Isolated providers](#isolated-providers) follow different file access and delegation rules.
+
+### omp orchestrators and workers
 
 - **Any provider, chosen per role.** Pick a model and thinking level for the orchestrator and a set of models for the workers, across any providers omp is signed in to. You can also move a single worker to another model, including a stopped one. Each provider’s newest models appear first. Dates come from the [Models.dev](https://models.dev/) snapshot bundled with Arkride, not a live lookup. Prices are omp’s base input and output rates in USD per million tokens. Hover over a price for the per-token rates.
 - **Each session keeps its own choices.** New sessions copy the models, thinking levels, enabled and preferred accounts, and fallback models from Settings. Changing those defaults later leaves existing sessions alone. Each new prompt, including a suggestion or **Send all**, starts with the session’s choices, even after a fallback.
@@ -61,11 +63,30 @@ When a run got something done, it is also instructed to sum that up in a sentenc
 
 ![A project page with a message box, three suggested next steps and three recent sessions with summaries, with demo data](screenshot-project.png)
 
+### Isolated providers
+
+On a supported desktop, open **Settings → Isolated → Add provider**. Enter a provider name, an HTTPS base URL for an OpenAI-compatible Chat Completions API (without `/chat/completions`), the model ID and its display name. Under **Allowed project**, select the one folder this entry may access and check the full path. If the folder is missing, add it from Arkride’s project list first. Optionally set a slash alias without the `/`, then enter the API key. Add another entry for each additional model or project. Saving does not contact the provider. **Runs may incur charges.**
+
+Entries are local to this desktop. Choose **Edit** to update one. Changing **Allowed project** revokes access to the previous folder. Changing the project or API address archives the previous MCP list and starts with no servers. If a project is removed, choose a new folder before using the entry again. Leave the key blank to keep it at the same address; changing the address requires a new key. **Disconnect** removes the entry from Arkride but does not revoke the key or delete local encrypted credentials or MCP files.
+
+In the approved project, turn off **Isolated copy** for a new session or use a session in the project folder. In the message box, choose the provider marked **(isolated)** and its model under either role. This choice is for this session only.
+
+- **Isolated orchestrator:** Each message starts a fresh text-only task without previous turns, project memory, attachments or browser tabs. Wait for it to finish before sending again. Choose **omp default** or another omp model to switch back. Your previous worker model choices are kept for omp.
+- **Workers with an isolated orchestrator:** Open **Workers** and clear **No workers** to allow delegation. Choose how many can run at once (Auto allows up to three). This limit applies to all sessions. The orchestrator can start up to five workers per message. Each uses the same model, service, approved project, file permissions and enabled MCP servers. Workers return their final text to that isolated orchestrator only and cannot delegate further. Each task may cost extra. Stop one worker in its pane or stop the orchestrator to interrupt all its running workers.
+- **Workers with an omp orchestrator:** Open **Workers**, clear **No workers**, then choose a provider marked **(isolated)** and check its model. If none are approved here, choose **Manage isolated providers**. Add an entry for this project or edit **Allowed project** to move an existing entry. Select other worker models alongside isolated ones to keep ordinary omp workers available too. Worker model changes during a turn apply on the next turn. A selected service can run independent workers concurrently up to the configured worker limit. A failed task cannot be relaunched on the same service during the same user turn. The orchestrator sends a text task and receives only the status. Read the result in the worker pane.
+- **One task without changing models:** In an idle session with an omp orchestrator and workers enabled, send `/isolated <task>` in the main message box. Select just one isolated worker or use the entry’s slash alias if several are available. The task and reply are not forwarded to the orchestrator.
+
+**Worker access** in **Settings → Isolated** applies only when an omp orchestrator delegates to that provider. It defaults to **Read-only**. With **Read-write (review each file)**, compare the path and the full before and after text on the desktop. Choose **Apply change** to write that file or **Reject** to leave it untouched. These workers cannot use MCP. Arkride blocks tasks and file content it identifies as containing secrets. Do not include credentials in tasks.
+
+**Isolation does not create a project copy.** Built-in file tools can list, read and write files only under the approved project root. **Ask before any change** limits those tools to reading. Other agents working in that folder can see file changes. Choose **Stop** in the running pane to interrupt a task.
+
+Under **Settings → MCP servers**, select the isolated provider to manage its separate list for `/isolated`, isolated orchestrators and their own workers. It inherits no servers from omp or the project. New servers start disabled, and changing a server’s configuration turns it off again. Enable only servers you trust: they may access files or services outside the project. Only enabled servers are available on the next run.
+
 ## Progress, browser and background
 
-- **See the plan and the work side by side.** Show the orchestrator, the workers or both. Each worker has its own transcript, tool calls, diffs, token and cost figures, Stop button and message box.
+- **See the plan and the work side by side.** Show the orchestrator, the workers or both. Each worker has its own transcript, tool calls, diffs, token and cost figures and Stop button. All but isolated workers also have a message box.
 - **Long conversations.** Scroll up to load earlier messages. Jumping to a to-do’s source shows the original message even if it hasn't loaded yet.
-- **Context recovery.** If the orchestrator runs out of context, Arkride tries once per run to trim the context, request a handoff if needed and resume automatically.
+- **Context recovery.** If the orchestrator runs out of context, Arkride tries once per run to trim the context, request a handoff if needed and resume automatically. If the handoff document is too large or invalid, Arkride tries compaction and resumes only after confirming there’s enough space.
 - **Images.** Click a pasted thumbnail to preview it before sending. On desktop, right-click an enlarged image for **Save image as…** or **Copy image**.
 - **Long prompts report progress.** Set an interval in **Settings → omp** (off by default) and, while a prompt runs, the orchestrator is asked at that interval what is verified done, what it is working on or blocked by, and what comes next. Reports are kept with the session until `/clear`. Each is an extra call to the orchestrator's model, asked as a side question that neither interrupts the work nor enters its context. None is asked while Arkride waits for usage or for your answer, and your own `/btw` goes first.
 - **Progress bars show estimates.** The orchestrator uses its latest report or checklist. Workers use their own checklists or estimates sent with tool calls. Estimates can drop as the scope grows. When a prompt finishes successfully, **All reports** shows **Completed** and the finish time alongside the start time. Each report keeps its original estimate. Turn off **Show progress bars** in **Settings → omp** to hide the bars.

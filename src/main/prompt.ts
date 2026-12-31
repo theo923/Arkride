@@ -1,5 +1,5 @@
 import { BROWSER_ACTIONS, INSPECT_FIELDS, WAIT_STATES } from '../shared/browser.ts';
-import { AUTO_WORKERS, MAX_WORKERS } from '../shared/limits.ts';
+import { AUTO_WORKERS, MAX_WORKERS, workerCap } from '../shared/limits.ts';
 import type { WorkerLimit } from '../shared/types.ts';
 import { OPEN_ITEMS_LANG, SUGGESTIONS_LANG, SUMMARY_LANG, TITLE_LANG } from '../shared/suggestions.ts';
 
@@ -136,8 +136,8 @@ ${FINISH}
 - Honor direct user-worker changes. Never restart or replace user-stopped workers unless asked.`;
 
 /** The whole prompt of a session with workers off. */
-const soloRole = (asks: boolean, browser: boolean) => `${INTRO} work.
-Workers are off; no \`task\` tool. Do everything yourself, including unfinished work. Earlier workers are unreachable; don't message or wait for them.
+const soloRole = (asks: boolean, browser: boolean, isolatedOnly = false) => `${INTRO} work.
+${isolatedOnly ? 'Only isolated workers are available. Handle work that needs system tools or direct replies yourself. Native workers are unavailable.' : "Workers are off; no `task` tool. Do everything yourself, including unfinished work. Earlier workers are unreachable; don't message or wait for them."}
 
 ## Design first
 - ${CHANGE_SCOPE}
@@ -158,6 +158,18 @@ ${FINISH}
 
 ## User changes
 - ${MORE_WORK} Add to \`todo\`. ${conflict(asks)}`;
+
+const ISOLATED_BRIEF =
+  'Send only a self-contained, project-safe text task. Never send secrets, credentials or private transcripts. Never read or relay blocked files, execute proposed code, or work around a denial.';
+
+const ISOLATED_PROMPT = `
+
+## Isolated worker
+
+- Use \`isolated_worker\` only for a user-requested project task. Each call starts a fresh worker run without system tools or MCP. An isolated provider is a service, not a worker. Never use an isolated provider as a native worker model.
+- ${ISOLATED_BRIEF}
+- If a task fails, do not relaunch the same task on the same service during this user turn, including retries.
+- Only the user can review changes or see its answer. You get status only. Do not wait for a reply, guess its content or retrieve it.`;
 
 const ASSISTANT_PROMPT = `
 
@@ -218,6 +230,8 @@ Leave out a session that is unfinished or contradicts another, and say so. Call 
  */
 export function orchestratorPrompt({
   hasAssistant,
+  isolatedCount = 0,
+  isolatedOnly,
   browser = true,
   pool,
   asks,
@@ -228,6 +242,8 @@ export function orchestratorPrompt({
 }: {
   browser?: boolean;
   hasAssistant: boolean;
+  isolatedCount?: number;
+  isolatedOnly?: boolean;
   pool: string[];
   asks: boolean;
   maxWorkers: WorkerLimit;
@@ -235,10 +251,14 @@ export function orchestratorPrompt({
   project?: string;
   merge?: boolean;
 }) {
-  let prompt = (workersOff ? soloRole(asks, browser) : orchestratorRole(asks, maxWorkers, browser)) + FINAL_BLOCKS + PROGRESS_REPORTS;
+  let prompt = (workersOff || isolatedOnly ? soloRole(asks, browser, !workersOff && isolatedOnly) : orchestratorRole(asks, maxWorkers, browser)) + FINAL_BLOCKS + PROGRESS_REPORTS;
   if (project) prompt += isolatedCopy(project) + (merge ? mergeSection : '');
   if (workersOff) return prompt;
-  if (pool.length) {
+  if (isolatedCount) prompt += `${ISOLATED_PROMPT}\n- Reuse the same selected service for independent tasks concurrently, with at most ${workerCap(maxWorkers)} workers at work at once.`;
+  if (isolatedCount === 1) prompt += '\n- The single selected isolated service is used automatically; omit `providerIndex`.';
+  if (isolatedCount > 1)
+    prompt += `\n- Select the requested isolated service with numeric \`providerIndex\` (1 through ${isolatedCount}, in isolated selection order). Never fall back to another service. Ask which service to use if unspecified.`;
+  if (!isolatedOnly && pool.length) {
     prompt += `
 
 ## Worker models
@@ -342,6 +362,26 @@ export const MERGE_TOOL = {
       title: { type: 'string', description: 'Short name summarizing the combined changes; needed for `finish`.' },
     },
     required: ['action'],
+    additionalProperties: false,
+  },
+} as const;
+
+export const ISOLATED_TOOL = {
+  name: 'isolated_worker',
+  label: 'Isolated worker',
+  description: `${ISOLATED_BRIEF} The user sees the private answer; you receive status only.`,
+  loadMode: 'essential',
+  parameters: {
+    type: 'object',
+    properties: {
+      providerIndex: {
+        type: 'integer',
+        minimum: 1,
+        description: 'Isolated service number in selection order; required when multiple isolated services are selected. Omit for a single selected service.',
+      },
+      task: { type: 'string', description: 'One self-contained task with project-safe data only. No secrets or private transcripts.' },
+    },
+    required: ['task'],
     additionalProperties: false,
   },
 } as const;

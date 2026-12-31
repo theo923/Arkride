@@ -7,7 +7,7 @@ import { Icon } from './Icon.tsx';
 import { serverInput } from './mcpForm.ts';
 import { errorText, useStore } from './store.ts';
 
-const SCOPE = { user: 'All projects', project: 'This project' };
+const scopeLabels = (providerId?: string) => ({ user: providerId ? 'Isolated provider' : 'All projects', project: 'This project' });
 const TRANSPORT = { stdio: 'stdio', http: 'HTTP', sse: 'SSE' };
 
 function Credentials({ local, keys }: { local: boolean; keys: string[] }) {
@@ -36,6 +36,7 @@ function Credentials({ local, keys }: { local: boolean; keys: string[] }) {
 }
 
 interface EditorProps {
+  providerId?: string;
   server?: McpServer;
   servers: McpServer[];
   projectId: string | null;
@@ -43,7 +44,8 @@ interface EditorProps {
   onClose: () => void;
 }
 
-function ServerEditor({ server, servers, projectId, onSaved, onClose }: EditorProps) {
+function ServerEditor({ server, servers, projectId, providerId, onSaved, onClose }: EditorProps) {
+  const labels = scopeLabels(providerId);
   const dialog = useRef<HTMLDialogElement>(null);
   const [transport, setTransport] = useState<McpTransport>(server?.transport ?? 'stdio');
   const [busy, setBusy] = useState(false);
@@ -55,15 +57,15 @@ function ServerEditor({ server, servers, projectId, onSaved, onClose }: EditorPr
     if (busy) return;
     try {
       if (remove && server) {
-        const choice = await askDialog({ message: `Remove “${server.name}” from ${SCOPE[server.scope]}?`, buttons: ['Cancel', 'Remove'], primary: 1 });
+        const choice = await askDialog({ message: `Remove “${server.name}” from ${labels[server.scope]}?`, buttons: ['Cancel', 'Remove'], primary: 1 });
         if (choice !== 1) return;
         setBusy(true);
-        onSaved(await window.arkride.call('mcpRemove', projectId, server.scope, server.name));
+        onSaved(await window.arkride.call('mcpRemove', projectId, server.scope, server.name, providerId));
       } else {
         const input = serverInput(new FormData(form), transport, server);
-        if (!server && servers.some(other => other.name === input.name && other.scope === input.scope)) throw new Error(`“${input.name}” already exists in ${SCOPE[input.scope]}. Edit it instead.`);
+        if (!server && servers.some(other => other.name === input.name && other.scope === input.scope)) throw new Error(`“${input.name}” already exists in ${labels[input.scope]}. Edit it instead.`);
         setBusy(true);
-        onSaved(await window.arkride.call('mcpSave', projectId, input));
+        onSaved(await window.arkride.call('mcpSave', projectId, input, providerId));
       }
       dialog.current!.close();
     } catch (error) {
@@ -108,23 +110,25 @@ function ServerEditor({ server, servers, projectId, onSaved, onClose }: EditorPr
             <strong className="ellipsis" title={server.name}>
               {server.name}
             </strong>
-            <span className="faint">{SCOPE[server.scope]}</span>
+            <span className="faint">{labels[server.scope]}</span>
           </div>
         ) : (
           <div className="mcp-kind">
             <label>
               Server name
-              <input name="name" type="text" maxLength={100} placeholder="e.g. docs" />
+              <input name="name" type="text" maxLength={providerId ? 64 : 100} placeholder="e.g. docs" />
+              {providerId && <span className="faint">Start with A–Z or a–z. Use letters, digits and underscores only.</span>}
             </label>
             <label>
               Scope
               <select name="scope">
-                <option value="user">All projects</option>
+                <option value="user">{labels.user}</option>
                 {projectId && <option value="project">This project</option>}
               </select>
             </label>
           </div>
         )}
+        {providerId && server?.enabled && <p className="warn-text">Changing this server’s configuration turns it off. Review it before enabling it again.</p>}
         <div className="segmented" role="group" aria-label="Transport">
           {(['stdio', 'http', 'sse'] as const).map(type => (
             <button key={type} type="button" aria-pressed={type === transport} onClick={() => setTransport(type)}>
@@ -166,6 +170,32 @@ function ServerEditor({ server, servers, projectId, onSaved, onClose }: EditorPr
 /** MCP writes go straight to omp's files, independently of the settings form. */
 export function McpSettings() {
   const projectId = useStore(state => state.projectId);
+  const profiles = useStore(state => state.app!.isolatedProviders);
+  const [selected, setSelected] = useState<string>();
+  const profile = profiles?.find(entry => entry.id === selected);
+  const providerId = profile?.id;
+  return (
+    <>
+      {!!profiles?.length && (
+        <label>
+          MCP profile
+          <select value={providerId ?? ''} onChange={event => setSelected(event.target.value)}>
+            <option value="">omp</option>
+            {profiles.map(profile => (
+              <option key={profile.id} value={profile.id}>
+                {profile.name} (isolated) · {profile.modelName}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <ServerList key={profile ? `${profile.id}:${profile.projectId}:${profile.baseUrl}` : 'omp'} projectId={providerId ? null : projectId} providerId={providerId} />
+    </>
+  );
+}
+
+function ServerList({ projectId, providerId }: { projectId: string | null; providerId?: string }) {
+  const labels = scopeLabels(providerId);
   const [list, setList] = useState<McpList | null>(null);
   const [editor, setEditor] = useState<McpServer | 'new' | null>(null);
   const [problem, setProblem] = useState('');
@@ -182,16 +212,19 @@ export function McpSettings() {
       setBusy(false);
     }
   };
-  useEffect(() => void run(window.arkride.call('mcpList', projectId)), [projectId]);
+  useEffect(() => void run(window.arkride.call('mcpList', projectId, providerId)), [projectId, providerId]);
 
   const servers = list?.servers ?? [];
   const groups = Map.groupBy(servers, server => server.scope);
   return (
     <section className="mcp" aria-label="MCP servers">
+      {providerId && (
+        <p className="faint">Only servers you enable here are available on this provider’s next run. Enable only trusted servers: they may access files or services outside the project.</p>
+      )}
       {problem && (
         <div className="row" role="alert">
           <p className="error-text spacer">{problem}</p>
-          <button type="button" onClick={() => void run(window.arkride.call('mcpList', projectId))}>
+          <button type="button" disabled={busy} onClick={() => void run(window.arkride.call('mcpList', projectId, providerId))}>
             Reload
           </button>
         </div>
@@ -202,7 +235,7 @@ export function McpSettings() {
           <div className="mcp-toolbar">
             <div>
               <strong>{servers.length ? `${servers.filter(server => server.enabled).length} of ${servers.length} enabled` : 'No MCP servers yet'}</strong>
-              <p className="faint">{servers.length ? 'Changes are saved immediately.' : 'Add a local command or a remote URL to give omp more tools.'}</p>
+              <p className="faint">{providerId ? 'New servers start disabled.' : servers.length ? 'Changes are saved immediately.' : 'Add a local command or a remote URL to give omp more tools.'}</p>
             </div>
             <button type="button" className="primary" disabled={busy} onClick={() => setEditor('new')}>
               <Icon name="plus" /> Add server
@@ -216,14 +249,14 @@ export function McpSettings() {
           {Array.from(groups, ([scope, entries]) => (
             <div key={scope}>
               <h3 className="row">
-                <Icon name={scope === 'user' ? 'globe' : 'folder'} /> {SCOPE[scope]}
+                <Icon name={scope === 'user' ? 'globe' : 'folder'} /> {labels[scope]}
               </h3>
-              <ul className="mcp-list" aria-label={SCOPE[scope]}>
+              <ul className="mcp-list" aria-label={labels[scope]}>
                 {entries.map(server => {
                   const target = server.transport === 'stdio' ? [server.command, ...(server.args ?? [])].join(' ') : server.url;
                   return (
                     <li key={server.name} data-enabled={server.enabled}>
-                      <button type="button" className="mcp-edit" aria-label={`Edit ${server.name} (${SCOPE[scope]})`} disabled={busy} onClick={() => setEditor(server)}>
+                      <button type="button" className="mcp-edit" aria-label={`Edit ${server.name} (${labels[scope]})`} disabled={busy} onClick={() => setEditor(server)}>
                         <span className="mcp-icon">
                           <Icon name={server.transport === 'stdio' ? 'terminal' : 'globe'} />
                         </span>
@@ -244,11 +277,11 @@ export function McpSettings() {
                         type="checkbox"
                         role="switch"
                         className="settings-switch"
-                        aria-label={`Enable ${server.name} (${SCOPE[scope]})`}
+                        aria-label={`Enable ${server.name} (${labels[scope]})`}
                         title={server.enabled ? 'Enabled' : 'Disabled'}
                         checked={server.enabled}
                         disabled={busy}
-                        onChange={event => void run(window.arkride.call('mcpSetEnabled', projectId, scope, server.name, event.target.checked))}
+                        onChange={event => void run(window.arkride.call('mcpSetEnabled', projectId, scope, server.name, event.target.checked, providerId))}
                       />
                     </li>
                   );
@@ -258,6 +291,7 @@ export function McpSettings() {
           ))}
           {editor && (
             <ServerEditor
+              providerId={providerId}
               server={editor === 'new' ? undefined : editor}
               servers={servers}
               projectId={projectId}

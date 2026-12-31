@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
+import { ISOLATED_PROVIDER, hasIsolated, isolatedId, isolatedModel } from '../shared/isolated.ts';
 import type { BrowserAction, BrowserToolArgs, BrowserToolContent } from '../shared/browser.ts';
+import { isolatedCommand } from '../shared/commands.ts';
 import type {
   AgentMeta,
   AgentPatch,
@@ -27,7 +29,8 @@ import type {
   UiAnswer,
   UiRequest,
 } from '../shared/types.ts';
-import { ORCHESTRATOR_SHAKE_AT, WORKER_SHAKE_AT, workerCap } from '../shared/limits.ts';
+import { MAX_WORKERS, ORCHESTRATOR_SHAKE_AT, WORKER_SHAKE_AT, workerCap } from '../shared/limits.ts';
+import { replyImagePaths, replyKey } from '../shared/markdownImages.ts';
 import type { PetSignal } from './petEvents.ts';
 import { parseSuggestions, parseSummary, parseTitle } from '../shared/suggestions.ts';
 import { effectiveRouting, snapshotRouting } from '../shared/sessionRouting.ts';
@@ -35,20 +38,26 @@ import { firstReset, workerChoices } from '../shared/workerChoices.ts';
 import { workerCheckArgs } from './workerCheck.ts';
 import { accessArgs, agentPools, allowedAccounts, type ListedAccount, listAccounts, retryOverlay, userChains } from './accountAccess.ts';
 import { type AccountPolicy, accountPolicies } from './accountPriority.ts';
+import { IsolatedFailure, type IsolatedChild, type IsolatedDelegation, MAX_ISOLATED_ANSWER, runIsolated } from './isolated.ts';
+import { containsSecret } from './isolatedPolicy.ts';
 import { loadHistory, splitSelector } from './history.ts';
+import { readSessionImage } from './image.ts';
 import { dropWebuiModels } from './migrate.ts';
 import { SANDBOX_SETTINGS, SANDBOX_TOOL, SANDBOX_TOOLS, sandboxCommand } from './networkSandbox.ts';
 import { OmpClient, toCommands } from './omp.ts';
 import { finishWork, trackWork } from './openItems.ts';
+import { appendLog } from './persist.ts';
 import { intentPercent, splitProgress, todoPercent, todosOf } from './progress.ts';
-import { ASSISTANT_TOOL, BROWSER_TOOL, MERGE_TOOL, type MergeToolArgs, orchestratorPrompt, PROGRESS_QUESTION, relayPrompt } from './prompt.ts';
+import { ASSISTANT_TOOL, ISOLATED_TOOL, BROWSER_TOOL, MERGE_TOOL, type MergeToolArgs, orchestratorPrompt, PROGRESS_QUESTION, relayPrompt } from './prompt.ts';
 import { repoStats } from './repoStats.ts';
 import { Transcript } from './transcript.ts';
 import { workerPoolArgs } from './workerPool.ts';
 import { CONTINUE_PROMPT, isRateLimit, type ModelRequest, rateLimitSignal, recoveryArgs, switchReply } from './workerRecovery.ts';
 import type { ChatRef, OpenWebUI } from './webui.ts';
-import type { AgentEvent, Frame, HostToolCall, OmpState, OmpStats, UiFrame, WorkerProgress } from './wire.ts';
+import type { AgentEvent, Frame, HostToolCall, Message, OmpState, OmpStats, UiFrame, WorkerProgress } from './wire.ts';
 import type { Workspace } from './workspace.ts';
+
+const RECOVERABLE_HANDOFF_ERROR = /handoff input does not fit|handoff generation produced an invalid document\b/i;
 
 /** An Open WebUI worker. Its transcript stays on the server; Arkride keeps only where to find it. */
 interface AssistantRecord {
@@ -63,6 +72,7 @@ interface AssistantRecord {
 }
 
 export interface SessionRecord extends Assignment {
+  desktopOnly?: boolean;
   id: string;
   projectId: string;
   title: string;
@@ -105,6 +115,8 @@ export interface SessionHost {
   omp: string;
   settings: Settings;
   webui: OpenWebUI | null;
+  isolatedIds?(cwd: string): string[];
+  runIsolated?: typeof runIsolated;
   /** The accounts' usage, read anew. */
   quota(): Promise<Quota>;
   push(id: string, state: SessionState, agents: Record<string, AgentPatch>): void;
@@ -125,6 +137,13 @@ export interface SessionHost {
   filesChanged(session: Session): void;
   /** Something the user may want to come back for. */
   attention(session: Session, text: string, kind?: 'completion'): void;
+}
+
+interface HostRun {
+  controller: AbortController;
+  hostCallId?: string;
+  parent?: AbortSignal;
+  done?: Promise<unknown>;
 }
 
 interface Agent {
@@ -207,6 +226,8 @@ const WEB_POLICY = {
 };
 /** What everything waiting for a called-off launch is rejected with. */
 const CANCELLED = new Error('Stopped before omp started');
+const REVIEW_PREFIX = 'arkride-isolated-review:';
+class IsolatedDispatchFailure extends Error {}
 
 /** One start of omp, from the first thing read for it until its process is gone. */
 interface Launch {
@@ -303,7 +324,31 @@ export async function finalizeMerged(
   return { merged, kept };
 }
 
+/** Only the last completed assistant answer can return to an isolated parent. */
+function isolatedAnswer(message?: Message) {
+  if (!message || message.role !== 'assistant' || (message.stopReason && message.stopReason !== 'stop')) return '';
+  if (typeof message.content === 'string') return message.content.slice(0, MAX_ISOLATED_ANSWER);
+  let text = '';
+  for (const block of message.content) {
+    if (block.type === 'text' && typeof block.text === 'string') text += block.text.slice(0, MAX_ISOLATED_ANSWER - text.length);
+    if (text.length === MAX_ISOLATED_ANSWER) break;
+  }
+  return text;
+}
+
 const selector = ({ model, thinking }: ModelChoice) => (model && thinking ? `${model}:${thinking}` : model);
+const isIsolated = ({ model }: ModelChoice) => ISOLATED_PROVIDER.test(model);
+const nativeChoice = ({ model }: ModelChoice) => !ISOLATED_PROVIDER.test(model);
+const ISOLATED_SWITCH = /^\s*\/(?:switch|model|advisor)\b[^\n]*\bisolated(?:[/:]|\s|$)/i;
+function nativeAccounts<T>(accounts: Record<string, T>) {
+  let filtered: Record<string, T> | undefined;
+  for (const provider in accounts) {
+    if (!ISOLATED_PROVIDER.test(provider)) continue;
+    filtered ??= { ...accounts };
+    delete filtered[provider];
+  }
+  return filtered ?? accounts;
+}
 /** The workers' models when the orchestrator has to choose among them, which omp is set up for when it starts. */
 const poolOf = ({ workers, workersOff }: { workers: ModelChoice[]; workersOff?: boolean }) => (!workersOff && workers.length > 1 ? workers.map(selector) : []);
 const isActive = (status: Status) => status === 'running' || status === 'waiting';
@@ -355,7 +400,7 @@ export class Session {
   #agents = new Map<string, Agent>();
   #state: SessionState = { todos: [], requests: [], queued: [], removed: [], git: null };
   #finishedReply = false;
-  #overflow: 'pending' | 'handoff' | 'resuming' | 'attempted' | undefined;
+  #overflow: { handoffRejected: boolean } | 'handoff' | 'resuming' | 'attempted' | undefined;
   #gitRunning = false;
   #gitAgain = false;
   #loaded: Promise<void> | null = null;
@@ -379,8 +424,14 @@ export class Session {
   /** The user's own side questions: how many are being sent, and the records of those running. */
   #asking = 0;
   #asides = new Set<string>();
-  /** Host tool calls under way: an assistant's by its worker id, a browser action by its call id. */
-  #runs = new Map<string, { controller: AbortController; hostCallId?: string }>();
+  /** Host calls and independent workers. Wait for dedicated processes to exit on shutdown. */
+  #runs = new Map<string, HostRun>();
+  /** These confirmations are local, never extension UI responses. */
+  #reviews = new Map<string, (approved: boolean) => void>();
+  #isolatedStarts = 0;
+  #isolatedFailed = new Set<string>();
+  #isolatedActive = new Set<string>();
+  #isolatedNotices = new Set<string>();
   #stopping = false;
   /** The omp process ending for a restart or for idleness; a new one starts after it. */
   #closing: Promise<void> | null = null;
@@ -423,6 +474,32 @@ export class Session {
     this.#host = host;
     this.#state.removed = record.removed ?? [];
     this.#agent('main', 'main');
+  }
+
+  get #isolatedPlanner() {
+    return isIsolated(this.record.planner);
+  }
+
+  get #isolatedWorker() {
+    const { workers, workersOff, isolated, workspace, merge } = this.record;
+    return !this.#isolatedPlanner && !this.#sandbox && !workersOff && !isolated && !workspace && !merge && workers.some(isIsolated);
+  }
+
+  get #isolatedOnly() {
+    return this.record.workers.some(isIsolated) && !this.record.workers.some(nativeChoice);
+  }
+
+  /** The isolated profile is not an omp provider. Never put its selectors in a native launch or switch. */
+  #nativeRouting() {
+    const { planner, workers, preferredAccounts, disabledAccounts, fallbackModels } = effectiveRouting(this.record, this.#host.settings);
+    if (!nativeChoice(planner)) throw new Error('An isolated provider requires a direct text prompt.');
+    return {
+      planner,
+      workers: workers.filter(nativeChoice),
+      preferredAccounts: nativeAccounts(preferredAccounts),
+      disabledAccounts: nativeAccounts(disabledAccounts),
+      fallbackModels: fallbackModels.filter(nativeChoice),
+    };
   }
 
   /** Where the session works now: an isolated one's copy changes over its life. */
@@ -614,11 +691,17 @@ export class Session {
   #load() {
     this.#loaded ??= (async () => {
       const { sessionFile, forkFrom, tainted = false, assistants } = this.record;
+      if (this.#isolatedPlanner) {
+        this.#update(this.#main, { model: this.record.planner.model });
+        this.#refreshGit();
+        return;
+      }
       this.#tainted = tainted;
       // A fork omp has not saved yet shows what it was forked from.
       const file = sessionFile ?? forkFrom;
       if (file && existsSync(file)) {
         const { agents, todos, webui } = await loadHistory(file);
+        if (this.#isolatedPlanner) return;
         this.#tainted ||= webui || assistants.some(assistant => !assistant.private);
         // A prompt sent while this read the file already marked the orchestrator as running.
         const { status, activity, startedAt } = this.#main.meta;
@@ -640,6 +723,7 @@ export class Session {
   // ---- Orchestrator
 
   #connect(): Promise<OmpClient> {
+    if (this.#isolatedPlanner) return Promise.reject(new Error('An isolated provider requires a direct text prompt.'));
     if (this.#launch) return this.#launch.client;
     const launch = { controller: new AbortController(), ready: false } as Launch;
     const { signal } = launch.controller;
@@ -683,6 +767,7 @@ export class Session {
     signal.throwIfAborted();
     await this.#load();
     signal.throwIfAborted();
+    if (this.#isolatedPlanner) throw CANCELLED;
     if (this.#tainted) throw new Error('This session holds text written by Open WebUI, which no agent may read. Start a new session.');
     if (this.record.isolated && !this.record.workspace) {
       const { activity } = this.#main.meta;
@@ -695,7 +780,7 @@ export class Session {
     }
     this.#outdated = false;
     const { id, approval, sessionFile, forkFrom, workersOff } = this.record;
-    const route = effectiveRouting(this.record, this.#host.settings);
+    const route = this.#nativeRouting();
     const { planner, workers, preferredAccounts, disabledAccounts, fallbackModels } = route;
     const folder = join(this.#host.folder, 'sessions');
     mkdirSync(folder, { recursive: true });
@@ -710,6 +795,7 @@ export class Session {
       listed = await (off ? list : list.catch(() => []));
       signal.throwIfAborted();
     }
+    listed = listed.filter(account => !ISOLATED_PROVIDER.test(account.provider));
     this.#allowed = allowedAccounts(listed, disabledAccounts);
     this.#providers = [...new Set(listed.map(account => account.provider))];
     this.#ownChains = fallbackModels.length ? await userChains(this.#host.omp, this.#cwd) : {};
@@ -718,7 +804,9 @@ export class Session {
     this.#pool = poolOf({ workers, workersOff });
     this.#workersOff = !!workersOff;
     if (this.#sandbox && process.platform !== 'win32') throw new Error('ARKRIDE_NETWORK_SANDBOX=1 requires Windows. No agent was started.');
-    const hasAssistant = !this.#sandbox && this.#host.webui !== null && !this.#workersOff;
+    const isolatedCount = this.#isolatedWorker ? this.record.workers.filter(isIsolated).length : 0;
+    const isolatedOnly = this.#isolatedOnly;
+    const hasAssistant = !this.#sandbox && this.#host.webui !== null && !this.#workersOff && !isolatedOnly;
     const merge = !this.#sandbox && !!this.record.merge;
     const project = this.record.workspace && this.#projectPath;
     const { maxWorkers } = this.#host.settings;
@@ -726,6 +814,8 @@ export class Session {
       promptFile,
       orchestratorPrompt({
         hasAssistant,
+        isolatedCount,
+        isolatedOnly,
         browser: !!this.#host.browserTool,
         pool: this.#pool,
         asks: approval !== 'yolo',
@@ -738,7 +828,7 @@ export class Session {
     this.#writeOverlay(route);
 
     const args = ['--config', this.#overlayFile, '--append-system-prompt', promptFile, '--approval-mode', approval];
-    this.#rosterFile = this.#workersOff ? '' : join(folder, `${id}.workers.json`);
+    this.#rosterFile = this.#workersOff || isolatedOnly ? '' : join(folder, `${id}.workers.json`);
     this.#writeRoster();
     args.push(...workerPoolArgs(join(folder, `${id}.pool.ts`), this.#pool, this.#rosterFile || null, !!this.#host.browserTool, this.#sandbox));
     args.push(...accessArgs(join(folder, `${id}.accounts.ts`), this.#allowed));
@@ -748,7 +838,7 @@ export class Session {
     if (this.#sandbox) {
       // Restrict discovery at startup as well as calls: a hook alone cannot stop an MCP server starting.
       for (let index = 0; index < args.length; index++) if (args[index] === '-e') args[index] = '--trusted-extension';
-      const tools = SANDBOX_TOOLS.filter(name => !(name === 'ask' && approval === 'yolo') && !(name === 'task' && this.#workersOff));
+      const tools = SANDBOX_TOOLS.filter(name => !(name === 'ask' && approval === 'yolo') && !(name === 'task' && (this.#workersOff || isolatedOnly)));
       args.push('--untrusted-project', '--cwd', this.#cwd, '--tools', tools.join(','), '--only-mcp', randomUUID());
     }
     if (planner.model) args.push('--model', planner.model);
@@ -780,7 +870,13 @@ export class Session {
         omp.request({ type: 'set_event_filter', events: null, messageUpdates: 'delta' }),
         omp.request({
           type: 'set_host_tools',
-          tools: [...(this.#host.browserTool ? [BROWSER_TOOL] : []), ...(this.#sandbox ? [SANDBOX_TOOL] : []), ...(hasAssistant ? [ASSISTANT_TOOL] : []), ...(project && merge ? [MERGE_TOOL] : [])],
+          tools: [
+            ...(this.#host.browserTool ? [BROWSER_TOOL] : []),
+            ...(this.#sandbox ? [SANDBOX_TOOL] : []),
+            ...(hasAssistant ? [ASSISTANT_TOOL] : []),
+            ...(isolatedCount ? [ISOLATED_TOOL] : []),
+            ...(project && merge ? [MERGE_TOOL] : []),
+          ],
         }),
       ]);
       signal.throwIfAborted();
@@ -804,8 +900,8 @@ export class Session {
   }
 
   /** omp re-reads this overlay before every spawn, so a new worker model applies to the next worker. JSON is valid YAML. */
-  #writeOverlay({ planner, workers, fallbackModels } = effectiveRouting(this.record, this.#host.settings)) {
-    const { workersOff } = this.record;
+  #writeOverlay({ planner, workers, fallbackModels } = this.#nativeRouting()) {
+    const workersOff = this.record.workersOff || this.#isolatedOnly;
     const overrides: Record<string, string> = {};
     const pool = poolOf({ workers, workersOff });
     // An override would forbid choosing per task, so only a single model is set that way.
@@ -862,7 +958,7 @@ export class Session {
   async #refreshState(keepAdvisor = false) {
     const omp = this.#omp!;
     const state = await omp.request<OmpState>({ type: 'get_state' });
-    if (omp !== this.#omp) return;
+    if (omp !== this.#omp || this.#isolatedPlanner) return;
     const { model, thinkingLevel, contextUsage } = state;
     const current = model && `${model.provider}/${model.id}`;
     if (this.#launch?.omp === omp) {
@@ -898,7 +994,8 @@ export class Session {
       contextPercent: stats.contextUsage?.percent ?? undefined,
       contextWindow: stats.contextUsage?.contextWindow ?? this.#main.meta.contextWindow,
     });
-    return stats.contextUsage?.percent;
+    // omp reports zero percent when it doesn't know the model's window.
+    if (stats.contextUsage?.contextWindow !== 0) return stats.contextUsage?.percent;
   }
 
   #exited(error: Error) {
@@ -912,12 +1009,12 @@ export class Session {
     this.#interruptions++;
     this.#dropOutage();
     for (const agent of this.#agents.values()) {
-      if (agent.meta.kind === 'webui') continue;
+      if (agent.meta.kind === 'webui' || agent.meta.kind === 'isolated') continue;
       agent.transcript.settle();
       if (isActive(agent.meta.status)) this.#update(agent, { status: 'aborted' });
       this.#dropHeld(agent); // Also those a finished worker still had waiting.
     }
-    for (const { controller } of this.#runs.values()) controller.abort();
+    for (const [id, run] of this.#runs) if (run.hostCallId !== undefined || this.#agents.get(id)?.meta.kind !== 'isolated') run.controller.abort();
     if (!this.#stopping) {
       this.#main.transcript.notice('error', error.message);
       this.#update(this.#main, { status: 'failed' });
@@ -958,6 +1055,8 @@ export class Session {
    * Rejects when the run fails, omp goes, or the user takes over.
    */
   runToEnd(text: string) {
+    if (hasIsolated(this.record)) return Promise.reject(new Error('An isolated provider requires a direct prompt from the main composer.'));
+    if (isolatedCommand.test(text.trimStart())) return Promise.reject(new Error('Send /isolated directly from the main composer.'));
     const ended = this.waitForEnd();
     if (!this.#deleted) void this.prompt(text).catch((error: Error) => this.#endRun(error));
     return ended;
@@ -1040,8 +1139,31 @@ export class Session {
   }
 
   async prompt(text: string, images: ImageAttachment[] = [], queue = false) {
-    if (MCP_COMMAND.test(text)) return this.#mcp(text, this.#main);
+    const command = isolatedCommand.exec(text.trimStart());
+    if (command) {
+      const task = command.input.slice(command[0].length).trim();
+      if (!task) throw new Error('Give /isolated a task.');
+      if (queue || images.length) throw new Error('/isolated accepts only direct text, without images or queueing.');
+      return this.#startIsolated(task, 'worker', command[1]);
+    }
+    if (this.#isolatedPlanner && (queue || images.length)) throw new Error('An isolated provider accepts only direct text, without images or queueing.');
     if (/^\/clear\s*$/.test(text)) return this.#clear();
+    if (this.#isolatedPlanner) {
+      if (!text.trim() || text.trimStart().startsWith('/')) throw new Error('An isolated provider accepts only direct text, without commands.');
+      return this.#startIsolated(text, 'main', this.record.planner.model);
+    }
+    if (!text.trimStart().startsWith('/')) {
+      this.#isolatedStarts = 0;
+      this.#isolatedFailed = new Set();
+      this.#isolatedNotices = new Set();
+    }
+    return this.#nativePrompt(text, images, queue);
+  }
+
+  async #nativePrompt(text: string, images: ImageAttachment[] = [], queue = false) {
+    if (this.#isolatedPlanner) throw new Error('An isolated provider requires a direct text prompt.');
+    if (ISOLATED_SWITCH.test(text)) throw new Error('Select an isolated provider in the model picker.');
+    if (MCP_COMMAND.test(text)) return this.#mcp(text, this.#main);
     const side = SIDE_QUESTION.exec(text);
     if (side) return this.#askAside(text.slice(side[0].length).trim());
     const { record } = this;
@@ -1097,10 +1219,232 @@ export class Session {
     }
   }
 
+  async #startIsolated(task: string, target: 'main' | 'worker' | HostToolCall, requested?: string) {
+    if (this.#sandbox) throw new IsolatedDispatchFailure('/isolated is unavailable in the network sandbox.');
+    const hostCall = typeof target === 'object' ? target : undefined;
+    const main = target === 'main';
+    const { record } = this;
+    const assigned = record.workers;
+    if (hostCall) {
+      // Check the live assignment, not just the tools this process started with.
+      if (!this.#isolatedWorker || record.workersOff || !this.#launch?.ready || this.#outdated || this.#stopping || !isActive(this.status))
+        throw new IsolatedDispatchFailure('Isolated worker unavailable.');
+    } else {
+      const before = this.#interruptions;
+      if (this.#closing) await this.#closing;
+      await this.#load();
+      if (this.#deleted || before !== this.#interruptions || (main ? requested !== record.planner.model : assigned !== record.workers)) throw CANCELLED;
+      if (!main && record.workersOff) throw new Error('Workers are off in this session. Turn them on to use /isolated.');
+      if (this.hasWork) throw new Error('This session is busy. Wait for it to finish before starting an isolated run.');
+    }
+    if (record.isolated || record.workspace || record.merge) throw new IsolatedDispatchFailure('/isolated cannot work in an isolated copy or merge session.');
+
+    const approved = this.#host.isolatedIds?.(this.#cwd) ?? [];
+    let provider: string | undefined;
+    if (main) provider = isolatedId(record.planner.model);
+    else if (requested !== undefined) provider = isolatedId(isolatedModel(requested));
+    else {
+      const workers = record.workers.filter(isIsolated);
+      const index = hostCall?.arguments.providerIndex;
+      if (!hostCall && !workers.length && approved.length === 1) provider = approved[0];
+      else if (workers.length === 1 && (index === undefined || (typeof index === 'number' && Number.isInteger(index) && index >= 1 && index <= MAX_WORKERS))) provider = isolatedId(workers[0]!.model);
+      else if (typeof index === 'number' && Number.isInteger(index) && index >= 1 && index <= workers.length) provider = isolatedId(workers[index - 1]!.model);
+      else throw new IsolatedDispatchFailure('Select a valid isolated provider using providerIndex.');
+    }
+    if (!provider || !approved.includes(provider)) throw new IsolatedDispatchFailure('Isolated provider unavailable for this project.');
+
+    if (main) this.#isolatedStarts = 0;
+    const key = hostCall ? JSON.stringify([provider, task.trim().replace(/\s+/g, ' ')]) : undefined;
+    const failed = this.#isolatedFailed;
+    if (key !== undefined) {
+      if (failed.has(key)) throw new IsolatedDispatchFailure('This isolated task already failed in this turn.');
+      if (this.#isolatedActive.has(key)) throw new IsolatedDispatchFailure('This isolated task is already running.');
+      this.#reserveIsolated(1);
+      this.#isolatedActive.add(key);
+    }
+    const { agent, run } = this.#registerIsolated(task, provider, main, hostCall?.toolCallId, hostCall?.id);
+    const done = this.#runIsolated(agent, run.controller.signal, provider, undefined, !!hostCall);
+    run.done = done;
+    if (key !== undefined) {
+      try {
+        const result = await done;
+        if (result.status === 'failed') {
+          failed.add(key);
+          throw new IsolatedDispatchFailure(result.error ?? 'Isolated worker did not complete.');
+        }
+        if (result.status === 'aborted') throw new IsolatedDispatchFailure('Isolated worker stopped.');
+      } finally {
+        this.#isolatedActive.delete(key);
+      }
+    }
+  }
+
+  #reserveIsolated(count: number, limit = MAX_WORKERS) {
+    const cap = Math.min(limit, workerCap(this.#host.settings.maxWorkers));
+    let active = 0;
+    for (const { meta } of this.#agents.values()) {
+      if (meta.kind !== 'main' && isActive(meta.status)) active++;
+    }
+    if (active + count > cap) throw new IsolatedDispatchFailure('Isolated worker concurrency limit reached.');
+    if (this.#isolatedStarts + count > MAX_WORKERS) throw new IsolatedDispatchFailure('Isolated worker turn limit reached.');
+    this.#isolatedStarts += count;
+  }
+
+  #registerIsolated(task: string, provider: string, main: boolean, parentCallId?: string, hostCallId?: string) {
+    const agent = main ? this.#main : this.#agent(`Isolated-${randomUUID()}`, 'isolated');
+    const run: HostRun = { controller: new AbortController(), hostCallId };
+    this.#runs.set(agent.meta.id, run);
+    const { record } = this;
+    record.title ||= main ? task.split('\n', 1)[0]!.slice(0, 80) : 'Isolated worker';
+    record.updatedAt = Date.now();
+    agent.transcript.message({ role: 'user', content: task, timestamp: record.updatedAt });
+    this.#update(agent, { role: main ? '' : 'Restricted worker', model: isolatedModel(provider), thinking: '', task, parentCallId, status: 'running', activity: 'Starting' });
+    if (!main) this.#notice('info', 'Isolated worker started. Follow its progress in Workers.');
+    return { agent, run };
+  }
+
+  #isolatedDelegation(provider: string, parent: AbortSignal): IsolatedDelegation {
+    const { projectId } = this.record;
+    const cwd = this.#cwd;
+    const limit = workerCap(this.#host.settings.maxWorkers);
+    return {
+      limit,
+      run: async (tasks, signal, toolCallId, child) => {
+        const { record } = this;
+        if (this.#deleted || parent.aborted || signal.aborted || this.#runs.get('main')?.controller.signal !== parent || !isActive(this.status)) throw CANCELLED;
+        if (
+          record.workersOff ||
+          record.isolated ||
+          record.workspace ||
+          record.merge ||
+          record.projectId !== projectId ||
+          this.#cwd !== cwd ||
+          isolatedId(record.planner.model) !== provider ||
+          !this.#host.isolatedIds?.(cwd).includes(provider)
+        )
+          throw new Error('Isolated worker unavailable.');
+        if (!tasks.length || tasks.some(task => typeof task !== 'string' || !task.trim())) throw new Error('Invalid isolated worker tasks.');
+        this.#reserveIsolated(tasks.length, limit);
+        // Register the entire batch before invoking even the first child.
+        const batch = tasks.map(task => this.#registerIsolated(task, provider, false, toolCallId));
+        return Promise.all(
+          batch.map(({ agent, run }) => {
+            run.parent = parent;
+            const combined = AbortSignal.any([parent, signal, run.controller.signal]);
+            const done = this.#runIsolated(agent, combined, provider, child);
+            run.done = done;
+            return done;
+          }),
+        );
+      },
+    };
+  }
+
+  #reviewChange(isolatedChange: NonNullable<UiRequest['isolatedChange']>, signal: AbortSignal) {
+    if (signal.aborted || this.#stopping || this.#deleted) return Promise.resolve(false);
+    const id = `${REVIEW_PREFIX}${randomUUID()}`;
+    const title = 'Review isolated worker change';
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const cancel = () => finish(false);
+    const finish = (approved: boolean) => {
+      signal.removeEventListener('abort', cancel);
+      this.#reviews.delete(id);
+      this.#setState({ requests: this.requests.filter(request => request.id !== id) });
+      resolve(approved && !signal.aborted && !this.#stopping && !this.#deleted);
+    };
+    this.#reviews.set(id, finish);
+    signal.addEventListener('abort', cancel, { once: true });
+    this.#setState({ requests: [...this.requests, { id, method: 'confirm', title, approval: true, isolatedChange }] });
+    this.#host.attention(this, title);
+    return promise;
+  }
+
+  async #runIsolated(agent: Agent, signal: AbortSignal, provider: string, child?: IsolatedChild, hostCall = false) {
+    const { id, task } = agent.meta;
+    let finalMessage: Message | undefined;
+    let text = '';
+    const onEvent = (event: AgentEvent) => {
+      if (signal.aborted || event.type === 'retry_fallback_applied') return;
+      if (child) {
+        if (event.type === 'message_start' || event.type === 'tool_execution_start') finalMessage = undefined;
+        if (event.type === 'message_end') finalMessage = event.message;
+      }
+      // The isolated process echoes its prefixed prompt. Only show the original task.
+      if (event.type === 'message_end' && event.message.role === 'user') return;
+      this.#workerEvent(agent, event);
+    };
+    let status: 'completed' | 'failed' | 'aborted' = 'completed';
+    let failure = 'Isolated worker did not complete.';
+    const reviews = hostCall ? new AbortController() : undefined;
+    try {
+      if (child) {
+        signal.throwIfAborted();
+        await child(task, signal, onEvent);
+        if (!signal.aborted) {
+          text = isolatedAnswer(finalMessage);
+          if (!text.trim()) status = 'failed';
+        }
+      } else {
+        const delegation = agent === this.#main && !this.record.workersOff ? this.#isolatedDelegation(provider, signal) : undefined;
+        await (this.#host.runIsolated ?? runIsolated)(
+          this.#cwd,
+          task,
+          signal,
+          onEvent,
+          this.record.approval,
+          provider,
+          delegation,
+          reviews ? (proposal, pending) => this.#reviewChange(proposal, AbortSignal.any([signal, pending, reviews.signal])) : undefined,
+        );
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        status = 'failed';
+        if (!child && (error instanceof IsolatedFailure || (!hostCall && error instanceof Error))) failure = error.message || failure;
+        agent.transcript.notice('error', failure);
+      }
+    } finally {
+      reviews?.abort();
+    }
+    this.#runs.delete(id);
+    // Even on an unexpected exit, wait for this parent's children to shut down.
+    if (agent === this.#main && this.#runs.size) {
+      const pending = [...this.#runs.values()].filter(run => run.parent === signal);
+      for (const run of pending) run.controller.abort();
+      await Promise.all(pending.map(run => run.done));
+    }
+    if (signal.aborted) status = 'aborted';
+    agent.transcript.settle();
+    this.record.updatedAt = Date.now();
+    if (agent === this.#main) {
+      const completed = status === 'completed';
+      this.record.completedAt = completed ? this.record.updatedAt : null;
+      this.#update(agent, { status: completed ? 'idle' : status, task: '', rateLimited: false });
+      this.#refreshGit();
+      if (completed) {
+        this.#host.pet?.(this, 'main', 'complete');
+        this.#host.attention(this, 'The orchestrator is done', 'completion');
+      } else if (status === 'failed') this.#host.attention(this, 'The orchestrator stopped with an error');
+    } else {
+      this.#update(agent, { status });
+      if (!hostCall || status === 'completed') this.#notice(status === 'failed' ? 'error' : 'info', `Isolated worker ${status}. See Workers for details.`);
+    }
+    this.#checkRun();
+    if (this.#omp && !this.#stopping && !this.hasWork) this.#stopWhenIdle();
+    return { status, text: status === 'completed' ? text : '', ...(hostCall && status === 'failed' ? { error: failure } : {}) };
+  }
+
   /** `/clear`. omp refuses while a response streams; the rejection gives the draft back. */
   async #clear() {
-    const omp = await this.#connect();
-    await omp.request({ type: 'clear_context' });
+    if ([...this.#agents.values()].some(({ meta }) => meta.kind === 'isolated' && isActive(meta.status))) throw new Error('Stop the isolated worker before using /clear.');
+    if (this.#isolatedPlanner) {
+      if (this.hasWork) throw new Error('Stop the isolated run before using /clear.');
+      delete this.record.sessionFile;
+      delete this.record.forkFrom;
+    } else {
+      const omp = await this.#connect();
+      await omp.request({ type: 'clear_context' });
+    }
     // A report on the cleared conversation is of no use either.
     this.#reportsHalted = true;
     this.timeReports();
@@ -1121,7 +1465,7 @@ export class Session {
     this.#dropOutage();
     this.#main.transcript.clear();
     this.#schedule();
-    if (!this.isBusy) this.#stopWhenIdle();
+    if (this.#omp && !this.isBusy) this.#stopWhenIdle();
   }
 
   /** `/btw`: the answer arrives later as a `btw_record` frame. It goes before a progress report under way. */
@@ -1174,7 +1518,7 @@ export class Session {
     clearTimeout(this.#reportTimer);
     const minutes = this.#host.settings.progressReportMinutes;
     const { status, startedAt } = this.#main.meta;
-    if (!minutes || this.#reportsHalted || !isActive(status) || startedAt === undefined) return this.#cancelReport();
+    if (this.#isolatedPlanner || !minutes || this.#reportsHalted || !isActive(status) || startedAt === undefined) return this.#cancelReport();
     const every = minutes * 60_000;
     const due = startedAt + (Math.floor((Date.now() - startedAt) / every) + 1) * every;
     const wait = () => {
@@ -1269,6 +1613,7 @@ export class Session {
   }
 
   setAdvisor(on: boolean) {
+    if (on && this.#isolatedPlanner) throw new Error('The advisor is unavailable with an isolated provider.');
     this.record.advisor = on;
     this.#host.changed();
     this.reload();
@@ -1357,8 +1702,14 @@ export class Session {
 
   /** Stops the orchestrator's turn. Workers keep running until they are stopped themselves. */
   async abort() {
-    const recovering = this.#overflow === 'handoff' || this.#overflow === 'pending' || this.#overflow === 'resuming';
+    const recovering = this.#overflow !== undefined && this.#overflow !== 'attempted';
     this.takeOver();
+    const main = this.#runs.get('main');
+    if (main) {
+      main.controller.abort();
+      await main.done;
+      return;
+    }
     const outage = this.#outage;
     this.#reportsHalted = true;
     this.timeReports();
@@ -1382,20 +1733,63 @@ export class Session {
   }
 
   answer(requestId: string, answer: UiAnswer) {
+    if (typeof requestId !== 'string') return;
+    if (requestId.startsWith(REVIEW_PREFIX)) {
+      this.#reviews.get(requestId)?.(isDeepStrictEqual(answer, { confirmed: true }));
+      return;
+    }
     this.#omp?.send({ type: 'extension_ui_response', id: requestId, ...answer });
     this.#setState({ requests: this.#state.requests.filter(request => request.id !== requestId) });
   }
 
   async assign(planner: ModelChoice, workers: ModelChoice[], workersOff?: boolean, routing: SessionRouting | undefined = this.record.routing) {
     ({ planner, workers, routing } = dropWebuiModels({ planner, workers, routing }));
+    const switchIsolation = (this.#isolatedPlanner || isIsolated(planner)) && planner.model !== this.record.planner.model;
+    const switchWorkers = !isDeepStrictEqual(this.record.workers.filter(isIsolated), workers.filter(isIsolated));
+    // Native launches keep their current overlay. reload() disables host delegation until the next launch.
+    if (switchIsolation || switchWorkers) {
+      if (this.hasWork) {
+        const direct = [...this.#runs].some(([id, run]) => run.hostCallId === undefined && this.#agents.get(id)?.meta.kind === 'isolated');
+        if (switchIsolation || this.#isolatedPlanner || direct || this.#stopping || !this.#launch) throw new Error('Wait for the session to finish before switching isolated providers.');
+      }
+      const added = workers.filter(choice => isIsolated(choice) && !this.record.workers.some(previous => previous.model === choice.model));
+      if (switchIsolation && isIsolated(planner)) added.push(planner);
+      if (added.length) {
+        const approved = this.#host.isolatedIds?.(this.#cwd) ?? [];
+        for (const choice of added) {
+          const id = isolatedId(choice.model);
+          if (!id || !approved.includes(id)) throw new Error('Isolated provider unavailable for this project.');
+        }
+      }
+    }
+    const wasIsolatedOnly = this.#isolatedOnly;
     const changed = selector(planner) !== selector(this.record.planner);
     const policyChanged = !isDeepStrictEqual(routing, this.record.routing);
     Object.assign(this.record, { planner, workers, workersOff, routing });
+    if (switchIsolation) {
+      if (this.#launch) this.#close();
+      // A session opened on an isolated provider skipped the native history and its trust check.
+      if (!this.#isolatedPlanner && (this.record.sessionFile || this.record.forkFrom)) this.#loaded = null;
+      this.#refusedModel = '';
+      this.#dropOutage();
+      this.#update(this.#main, { ...planner, contextPercent: undefined, contextWindow: undefined, tokens: 0, cost: 0 });
+      this.#host.changed();
+      await this.#closing;
+      return;
+    }
     this.#host.changed();
     if (!this.#launch) return;
     if (!this.#launch.ready) return this.reload();
     // Until the restart, omp keeps the overlay that matches its prompt and extension.
-    if (policyChanged || (changed && !planner.model) || !!workersOff !== this.#workersOff || poolOf(this.record).join() !== this.#pool.join()) this.reload();
+    if (
+      policyChanged ||
+      switchWorkers ||
+      (changed && !planner.model) ||
+      !!workersOff !== this.#workersOff ||
+      wasIsolatedOnly !== this.#isolatedOnly ||
+      poolOf({ workers: workers.filter(nativeChoice), workersOff }).join() !== this.#pool.join()
+    )
+      this.reload();
     else if (!this.#outdated) this.#writeOverlay();
     const omp = this.#omp;
     if (!omp || this.#closing || this.#preparing || !changed || !planner.model) return;
@@ -1406,7 +1800,7 @@ export class Session {
     // Another model was chosen rather than waiting: it goes on now.
     if (this.#outage?.at) {
       this.#dropOutage();
-      await this.prompt(CONTINUE_PROMPT);
+      await this.#nativePrompt(CONTINUE_PROMPT);
     }
   }
 
@@ -1429,17 +1823,22 @@ export class Session {
     this.#cancelReport();
     this.#dropOutage();
     for (const pending of this.#switches.values()) pending.end(new Error('The session was closed'));
-    for (const { controller } of this.#runs.values()) controller.abort();
-    await Promise.all([this.#omp?.stop(), this.#cancelled]);
+    const workers: Promise<unknown>[] = [];
+    for (const { controller, done } of this.#runs.values()) {
+      controller.abort();
+      if (done) workers.push(done);
+    }
+    await Promise.all([this.#omp?.stop(), this.#cancelled, ...workers]);
   }
 
-  async #recoverContext(omp: OmpClient) {
+  async #recoverContext(omp: OmpClient, handoffRejected: boolean) {
     const since = this.#interruptions;
     this.#overflow = 'handoff';
     const current = () => omp === this.#omp && since === this.#interruptions && this.#overflow === 'handoff';
     this.#update(this.#main, { status: 'running', activity: 'Trimming a full context' });
     try {
-      // A handoff needs output space too. Leave a quarter window for estimation error and the next reply.
+      // Leave a quarter window for estimation error and the next reply.
+      const hasRoom = (percent: number | null | undefined) => typeof percent === 'number' && percent >= 0 && percent <= 75;
       let percent: number | null | undefined;
       for (const message of ['/shake', '/shake thinking']) {
         const reply = await omp.request<{ agentInvoked?: boolean }>({ type: 'prompt', message });
@@ -1447,12 +1846,28 @@ export class Session {
         if (reply?.agentInvoked !== false) throw new Error('omp did not confirm the context trim');
         percent = await this.#refreshStats();
         if (!current()) return;
-        if (percent != null && percent <= 75) break;
+        if (hasRoom(percent)) break;
       }
-      if (percent == null || percent > 75) {
-        this.#update(this.#main, { activity: 'Handing off a full context' });
-        await omp.request({ type: 'handoff' });
-        if (!current()) return;
+      if (!hasRoom(percent)) {
+        if (!handoffRejected) {
+          this.#update(this.#main, { activity: 'Handing off a full context' });
+          try {
+            await omp.request({ type: 'handoff' });
+          } catch (error) {
+            if (!RECOVERABLE_HANDOFF_ERROR.test((error as Error).message)) throw error;
+            handoffRejected = true;
+          }
+          if (!current()) return;
+        }
+        if (handoffRejected) {
+          this.#update(this.#main, { activity: 'Compacting a full context' });
+          const result = await omp.request<{ summary: string }>({ type: 'compact' });
+          if (!current()) return;
+          if (!result?.summary?.trim()) throw new Error('omp did not confirm context compaction');
+          percent = await this.#refreshStats();
+          if (!current()) return;
+          if (!hasRoom(percent)) throw new Error('Could not confirm enough room to resume after compaction');
+        }
       }
       this.#overflow = 'resuming';
       void this.#refreshState().catch(() => {}); // The exit handler reports a lost process.
@@ -1475,11 +1890,13 @@ export class Session {
           this.#showWait();
         } else if (frame.status === 'error') {
           if (this.#overflow) this.#overflow = 'attempted';
-          const overflow = /context_length_exceeded|maximum context length|handoff input does not fit/i.test(frame.error?.message ?? '');
+          const message = frame.error?.message ?? '';
+          const handoffRejected = RECOVERABLE_HANDOFF_ERROR.test(message);
+          const overflow = handoffRejected || /context_length_exceeded|maximum context length/i.test(message);
           if (overflow && this.#omp && isActive(this.status) && !this.#reportsHalted && !this.#stopping && !this.#overflow) {
             this.#finishedReply = false;
-            this.#overflow = 'pending';
-            if (frame.sessionSettled) void this.#recoverContext(this.#omp);
+            this.#overflow = { handoffRejected };
+            if (frame.sessionSettled) void this.#recoverContext(this.#omp, handoffRejected);
             return;
           }
           this.#main.transcript.notice('error', frame.error?.message ?? 'The prompt failed');
@@ -1499,7 +1916,7 @@ export class Session {
         return;
       case 'session_settled':
         if (this.#overflow === 'handoff' || this.#overflow === 'resuming') return;
-        if (this.#overflow === 'pending' && this.#omp) return void this.#recoverContext(this.#omp);
+        if (typeof this.#overflow === 'object' && this.#omp) return void this.#recoverContext(this.#omp, this.#overflow.handoffRejected);
         for (const pending of this.#switches.values()) {
           if (pending.steered || pending.started) continue;
           pending.timers.push(setTimeout(() => pending.end(new Error('The orchestrator did not wake the worker')), WAKE_GRACE_MS));
@@ -1569,6 +1986,24 @@ export class Session {
     }
   }
 
+  /** Keep local pictures even when nobody opens this reply before its working copy goes away. */
+  async #saveReplyImages(reply: string) {
+    const paths = replyImagePaths(reply);
+    if (!paths.length) return;
+    const project = this.#cwd;
+    const key = replyKey(reply);
+    for (const path of paths) {
+      if (this.#deleted) return;
+      // Network shares are only read on display, never on background completion.
+      if (/^[/\\]{2}/.test(path) || /^[/\\]{2}/.test(resolve(project, path))) continue;
+      try {
+        await readSessionImage(this.#host.folder, this.record.id, path, project, key);
+      } catch {
+        // An unavailable picture must not prevent saving the rest.
+      }
+    }
+  }
+
   /** The run is over, with nothing left to wait for. */
   #settled() {
     // Before the status change, which already publishes. A message after the last reply leaves it without ideas.
@@ -1590,7 +2025,10 @@ export class Session {
     const completed = isActive(this.status) && !this.#reportsHalted && !this.#stopping && !rateLimited;
     this.record.updatedAt = Date.now();
     this.record.completedAt = completed && answered ? this.record.updatedAt : null;
-    if (completed && answered) this.#host.pet?.(this, 'main', 'complete');
+    if (completed && answered) {
+      if (reply.includes('![')) void this.#saveReplyImages(reply).catch(() => appendLog(this.#host.folder, 'Could not parse reply pictures'));
+      this.#host.pet?.(this, 'main', 'complete');
+    }
     if (isActive(this.status)) this.#update(this.#main, { status: 'idle' });
     const { reports } = this.record;
     const latest = reports?.at(-1);
@@ -1615,7 +2053,7 @@ export class Session {
     if (delayMs) this.#refused.set(model, Date.now() + delayMs);
     const quota = await this.#host.quota();
     if (this.#outage !== outage) return true; // The user or omp moved on.
-    const { planner, fallbackModels, disabledAccounts } = effectiveRouting(this.record, this.#host.settings);
+    const { planner, fallbackModels, disabledAccounts } = this.#nativeRouting();
     const next = model ? firstReset([{ model, thinking }, planner, ...fallbackModels], this.#refused, quota, disabledAccounts) : undefined;
     if (!next) {
       this.#outage = null;
@@ -1658,7 +2096,7 @@ export class Session {
     this.#refusedModel = '';
     const omp = await this.#connect();
     if (model !== this.#main.meta.model) await this.#setModel(omp, { model, thinking });
-    await this.prompt(CONTINUE_PROMPT);
+    await this.#nativePrompt(CONTINUE_PROMPT);
   }
 
   async #changePlanner(omp: OmpClient, planner: ModelChoice, changeModel: boolean) {
@@ -1671,6 +2109,7 @@ export class Session {
   }
 
   async #setModel(omp: OmpClient, { model, thinking }: ModelChoice, changeModel = true) {
+    if (this.#isolatedPlanner || ISOLATED_PROVIDER.test(model)) throw new Error('An isolated provider requires a direct text prompt.');
     if (changeModel) {
       const slash = model.indexOf('/');
       await omp.request({ type: 'set_model', provider: model.slice(0, slash), modelId: model.slice(slash + 1) });
@@ -1727,7 +2166,7 @@ export class Session {
         break;
       case 'agent_start':
         if (this.#overflow === 'resuming' || this.#overflow === 'handoff') this.#overflow = 'attempted';
-        else if (this.#overflow === 'pending') this.#overflow = undefined;
+        else if (typeof this.#overflow === 'object') this.#overflow = undefined;
         if (!this.record.pendingWork) {
           this.record.pendingWork = [];
           this.#host.changed();
@@ -1793,6 +2232,9 @@ export class Session {
   }
 
   #uiRequest(frame: UiFrame) {
+    if (typeof frame.id === 'string' && frame.id.startsWith(REVIEW_PREFIX)) return;
+    if (frame.targetId && this.#reviews.has(frame.targetId)) return;
+    delete frame.isolatedChange;
     switch (frame.method) {
       case 'select':
       case 'confirm':
@@ -1888,7 +2330,8 @@ export class Session {
     if (this.#switches.has(workerId)) throw new Error('A model switch is already under way');
     if (this.record.workersOff && !isActive(agent.meta.status)) throw new Error('Workers are off in this session. Turn them on to switch this worker.');
     if (!agent.meta.rateLimited || agent.meta.status === 'aborted') throw new Error('The worker is not rate limited');
-    const { workers, disabledAccounts } = effectiveRouting(this.record, this.#host.settings);
+    if (this.#isolatedOnly || ISOLATED_PROVIDER.test(model)) throw new Error('Isolated workers are one-shot.');
+    const { workers, disabledAccounts } = this.#nativeRouting();
     const choice = workerChoices(workers, agent.meta.model, models, quota, disabledAccounts).find(choice => choice.model === model);
     // Whitespace would end `/switch`'s argument.
     if (!choice || /\s/.test(selector(choice))) throw new Error(`${model} cannot take over this worker`);
@@ -1947,7 +2390,7 @@ export class Session {
         await sleep(APPLY_POLL_MS);
       }
       if (this.#switches.get(workerId) !== pending) return;
-      await this.prompt(relayPrompt(workerId, CONTINUE_PROMPT));
+      await this.#nativePrompt(relayPrompt(workerId, CONTINUE_PROMPT));
       if (!pending.started && this.status === 'failed') pending.end(new Error('The orchestrator could not wake the worker'));
     };
     // Deferred: a caller may be in the middle of updating this worker.
@@ -1978,6 +2421,10 @@ export class Session {
 
   async messageWorker(id: string, text: string, images: ImageAttachment[] = [], queue = false) {
     const agent = this.#agents.get(id);
+    if (isolatedCommand.test(text.trimStart())) throw new Error('Send /isolated directly from the main composer.');
+    if (agent?.meta.kind === 'isolated' || (!agent && id.startsWith('Isolated-'))) throw new Error('Isolated workers are one-shot. Send a new /isolated task in the main composer.');
+    if (this.#isolatedPlanner || this.#isolatedOnly) throw new Error('This isolated role does not support messaging other workers.');
+    if (ISOLATED_SWITCH.test(text)) throw new Error('Select an isolated provider in the model picker.');
     if (agent?.meta.kind === 'webui') {
       const assistant = this.record.assistants.find(entry => entry.id === id)!;
       void this.#ask(assistant, text, undefined, images).catch(() => {}); // `#ask` shows the failure in the transcript.
@@ -1994,7 +2441,7 @@ export class Session {
       }
     } else {
       if (this.record.workersOff) throw new Error('Workers are off in this session. Turn them on to message this worker.');
-      await this.prompt(relayPrompt(id, this.#withImages(text, images)));
+      await this.#nativePrompt(relayPrompt(id, this.#withImages(text, images)));
     }
   }
 
@@ -2008,7 +2455,7 @@ export class Session {
     const next = agent.held.shift();
     if (!next) return;
     this.#showHeld(agent);
-    await this.prompt(relayPrompt(agent.meta.id, this.#withImages(next.text, next.images)));
+    await this.#nativePrompt(relayPrompt(agent.meta.id, this.#withImages(next.text, next.images)));
   }
 
   #dropHeld(agent: Agent) {
@@ -2117,6 +2564,28 @@ export class Session {
         if (!this.#host.browserTool) throw new Error('Browser tab control requires Arkride desktop.');
         return this.#host.browserTool(args as unknown as BrowserToolArgs, signal);
       });
+    }
+    if (call.toolName === ISOLATED_TOOL.name) {
+      const omp = this.#omp;
+      let isError = true;
+      let text = 'Give the isolated worker a task.';
+      if (typeof args?.task === 'string' && containsSecret(args.task)) {
+        text = 'Task blocked. Remove secrets and send only a self-contained, project-safe task.';
+      } else if (typeof args?.task === 'string' && args.task.trim()) {
+        try {
+          await this.#startIsolated(args.task, call);
+          text = 'Isolated worker completed. Only the user can see its answer in Workers.';
+          isError = false;
+        } catch (error) {
+          text = error instanceof IsolatedDispatchFailure || error instanceof IsolatedFailure ? error.message : 'Isolated worker did not complete.';
+        }
+      }
+      if (isError && !this.#stopping && !this.#isolatedNotices.has(text)) {
+        this.#isolatedNotices.add(text);
+        this.#notice('error', text);
+      }
+      if (!this.#stopping && omp === this.#omp) omp?.send({ type: 'host_tool_result', id, result: { content: [{ type: 'text', text }] }, isError });
+      return;
     }
     if (call.toolName === MERGE_TOOL.name) {
       return this.#answer(id, async () => [{ type: 'text', text: await this.#host.mergeTool(this, args as unknown as MergeToolArgs) }]);

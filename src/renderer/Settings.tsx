@@ -8,6 +8,7 @@ import { AccountSwitches } from './AccountSwitches.tsx';
 import { BrowserAccess } from './BrowserAccess.tsx';
 import { Icon } from './Icon.tsx';
 import { McpSettings } from './McpSettings.tsx';
+import { IsolatedSettings } from './IsolatedSettings.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
 import { WEB, WINDOWS } from './platform.ts';
 import { ProviderSetup } from './NasSetup.tsx';
@@ -52,6 +53,7 @@ const TABS = [
   ['omp', 'omp'],
   ['accounts', 'Accounts'],
   ['assistant', 'Open WebUI'],
+  ['isolated', 'Isolated'],
   ['mcp', 'MCP servers'],
   ['updates', 'Tool updates'],
   ['storage', 'Storage'],
@@ -287,7 +289,9 @@ export function Settings() {
   }
   const { webui } = settings;
   const hasKey = key !== '' || app.hasWebuiKey;
-  const immediate = tab === 'mcp' || tab === 'updates' || tab === 'storage';
+  const profiles = !WEB ? app.isolatedProviders : undefined;
+  const tabs = profiles ? TABS : TABS.filter(([id]) => id !== 'isolated');
+  const immediate = tab === 'isolated' || tab === 'mcp' || tab === 'updates' || tab === 'storage';
   const done = immediate && settings === initialSettings.current && !key && !Object.keys(picks).length && !Object.keys(toggles).length;
 
   /** Whether the fields still name what the shared list was read with. */
@@ -366,12 +370,12 @@ export function Settings() {
     }
   };
   const onTabKey = (event: KeyboardEvent<HTMLElement>) => {
-    const at = TABS.findIndex(([id]) => id === tab);
-    const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: TABS.length - 1 }[event.key];
+    const at = tabs.findIndex(([id]) => id === tab);
+    const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: tabs.length - 1 }[event.key];
     if (to === undefined) return;
     event.preventDefault();
-    const next = (to + TABS.length) % TABS.length;
-    setTab(TABS[next]![0]);
+    const next = (to + tabs.length) % tabs.length;
+    setTab(tabs[next]![0]);
     (event.currentTarget.children[next] as HTMLElement).focus();
   };
   useEffect(() => {
@@ -407,7 +411,7 @@ export function Settings() {
         <header>
           <h2 id="settings-title">Settings</h2>
           <div className="settings-tabs" role="tablist" aria-label="Settings sections" onKeyDown={onTabKey}>
-            {TABS.map(([id, label]) => (
+            {tabs.map(([id, label]) => (
               <button
                 key={id}
                 type="button"
@@ -611,6 +615,11 @@ export function Settings() {
             )}
           </div>
 
+          {profiles && (
+            <div {...panel('isolated', tab)}>
+              <IsolatedSettings profiles={profiles} projects={app.projects} />
+            </div>
+          )}
           <div {...panel('mcp', tab)}>
             {/* Remount after writes so the editor reads the new package pins. */}
             {!updating && <McpSettings key={projectId} />}

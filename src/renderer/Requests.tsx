@@ -62,6 +62,29 @@ function TextRequest({ request, onAnswer }: Props) {
 }
 
 export function Request({ request, onAnswer }: Props) {
+  const change = request.isolatedChange;
+  if (change) {
+    return (
+      <section className="request" aria-label="Review isolated worker change">
+        <div className="request-title">Review isolated worker change</div>
+        <code className="request-title">{change.path}</code>
+        <div className="change-preview" tabIndex={0}>
+          <strong>Before</strong>
+          {change.before === null ? <p className="faint">New file</p> : <pre>{change.before}</pre>}
+          <strong>After</strong>
+          <pre>{change.after}</pre>
+        </div>
+        <div className="row">
+          <button type="button" onClick={() => onAnswer({ confirmed: false })}>
+            Reject
+          </button>
+          <button type="button" className="primary" onClick={() => onAnswer({ confirmed: true })}>
+            Apply change
+          </button>
+        </div>
+      </section>
+    );
+  }
   return (
     <section className="request" aria-label="The orchestrator needs an answer">
       {request.title && <div className="request-title">{request.title}</div>}

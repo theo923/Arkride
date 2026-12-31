@@ -6,7 +6,9 @@ import { accountHint, identityText, isPreferred, PROVIDERS } from './accounts.ts
 import { AccountSwitches } from './AccountSwitches.tsx';
 import { Icon } from './Icon.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
+import { WEB } from './platform.ts';
 import { applyModelSettings, changeFallback } from './sessionPicker.ts';
+import { openSettings } from './Settings.tsx';
 import { useStore } from './store.ts';
 import './sessionRouting.css';
 
@@ -123,16 +125,22 @@ function RoutingFields({ routing, onChange }: { routing: SessionRouting; onChang
   );
 }
 
-export function SessionModels({ assignment, onChange }: { assignment: Assignment; onChange: (next: Assignment) => void }) {
+export function SessionModels({ assignment, onChange, projectId, running }: { assignment: Assignment; onChange: (next: Assignment) => void; projectId?: string; running?: boolean }) {
   const settings = useStore(state => state.app!.settings);
+  const access = { projectId, copy: assignment.isolated };
   const id = useId().replace(/[^\w-]/g, '');
   const [open, setOpen] = useState(false);
   return (
     <>
-      <ModelPicker label="Orchestrator" value={assignment.planner} allowDefault onChange={planner => onChange({ ...assignment, planner })} />
+      <ModelPicker label="Orchestrator" value={assignment.planner} {...access} allowDefault onChange={planner => onChange({ ...assignment, planner })} />
       <ModelPicker
         multiple
         label="Workers"
+        {...access}
+        planner={assignment.planner}
+        running={running}
+        readOnly={assignment.approval === 'always-ask'}
+        manageIsolated={WEB ? undefined : () => openSettings('isolated')}
         value={assignment.workers}
         onChange={workers => onChange({ ...assignment, workers })}
         off={!!assignment.workersOff}

@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentPatch, Item, ShellStep } from '../shared/types.ts';
 import { INTENT_MARKER } from './progress.ts';
+import { ISOLATED_TOOL } from './prompt.ts';
 import type { AgentEvent, Block, Message, ShellTrace, StreamChange, ToolDetails } from './wire.ts';
 
 /** Longest tool output sent to the window; the full text stays in omp's transcript. */
@@ -231,7 +232,8 @@ export class Transcript {
   }
 
   #tool(callId: string, name: string, change: Partial<ToolItem>) {
-    if ('args' in change) change = { ...change, ...withIntent(change.args) };
+    // Only accepted tasks belong in the private worker pane, never in the planner's tool card.
+    if ('args' in change) change = name === ISOLATED_TOOL.name ? { args: {} } : { ...change, ...withIntent(change.args) };
     const index = this.#tools.get(callId);
     if (index === undefined) {
       this.#tools.set(callId, this.#append({ kind: 'tool', callId, name, args: {}, status: 'running', output: '', ...change }));
@@ -348,6 +350,7 @@ export class Transcript {
     const block = blocks[index];
     const { delta = '' } = change;
     if (change.type === 'toolcall_delta') {
+      if (block?.name === ISOLATED_TOOL.name) return;
       const item = block?.type === 'toolCall' ? this.#tools.get(block.id!) : undefined;
       if (item === undefined) return;
       const partial = this.#partial.get(item);

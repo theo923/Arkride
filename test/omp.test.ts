@@ -14,11 +14,14 @@ import { setImmediate as settled } from 'node:timers/promises';
 import { FrameDecoder } from '../src/main/frames.ts';
 import { recoveryArgs } from '../src/main/workerRecovery.ts';
 import { loadHistory } from '../src/main/history.ts';
-import { readImage } from '../src/main/image.ts';
+import type { IsolatedChild, IsolatedDelegation } from '../src/main/isolated.ts';
+import { readImage, readSessionImage } from '../src/main/image.ts';
 import { listMcp, removeMcp, saveMcp, setMcpEnabled } from '../src/main/mcp.ts';
 import { parseQuota, toCommands } from '../src/main/omp.ts';
 import { PROGRESS_QUESTION, relayPrompt } from '../src/main/prompt.ts';
+import { isolatedModel } from '../src/shared/isolated.ts';
 import { clampReportMinutes } from '../src/shared/limits.ts';
+import { replyKey } from '../src/shared/markdownImages.ts';
 import { parseSuggestions } from '../src/shared/suggestions.ts';
 import { finalizedNote, finalizeInTurn, finalizeMerged, parseGitStatus, reservedBy, Session, type SessionHost, type SessionRecord } from '../src/main/session.ts';
 import { Transcript } from '../src/main/transcript.ts';
@@ -177,6 +180,7 @@ test('commands say which a worker can run, and include the RPC-only ones once', 
       ['deploy', true],
       ['clear', true],
       ['btw', false],
+      ['isolated', false],
     ],
   );
 });
@@ -278,6 +282,20 @@ test('quota keeps accounts apart, names model windows and skips what has no figu
     },
     { id: 'anthropic:1', provider: 'anthropic', fetchedAt: 0, windows: [{ id: 'Weekly', label: 'Weekly', left: 0.75 }] },
   ]);
+});
+
+test('the planner never displays isolated task arguments from deltas, execution or history', () => {
+  const block = { type: 'toolCall', id: 'private', name: 'isolated_worker', arguments: { task: 'invented private text' } };
+  const transcript = new Transcript();
+  transcript.apply({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', contentIndex: 0, block } });
+  transcript.apply({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_delta', contentIndex: 0, delta: JSON.stringify(block.arguments) } });
+  assert.doesNotMatch(JSON.stringify(transcript.takePatch()), /invented private/);
+  transcript.apply({ type: 'tool_execution_start', toolName: block.name, toolCallId: block.id, args: block.arguments, intent: block.arguments.task });
+  assert.doesNotMatch(JSON.stringify(transcript.items), /invented private/);
+  const history = new Transcript();
+  history.message({ role: 'assistant', content: [block] });
+  assert.match(JSON.stringify(history.items), /isolated_worker/);
+  assert.doesNotMatch(JSON.stringify(history.items), /invented private/);
 });
 
 test('a tool call shows its arguments while they stream', () => {
@@ -409,7 +427,7 @@ test('git status is counted by index, working tree and untracked', () => {
 });
 
 /** A session whose omp is a pipe that accepts every command. A function as a reply gives the frames of one read. */
-async function fakeSession(t: TestContext, replies: Record<string, object> = {}, options: Partial<SessionHost & SessionRecord & { project: string }> = {}) {
+async function fakeSession(t: TestContext, replies: Record<string, object> = {}, options: Partial<SessionHost & SessionRecord & { project: string; fresh: boolean }> = {}) {
   const sent: {
     type: string;
     id?: string;
@@ -456,6 +474,8 @@ async function fakeSession(t: TestContext, replies: Record<string, object> = {},
     omp: 'omp',
     settings: { maxWorkers: 2, webui: { model: 'm' }, ...options.settings } as SessionHost['settings'],
     webui: options.webui ?? null,
+    isolatedIds: options.isolatedIds ?? (() => [firstId]),
+    runIsolated: options.runIsolated,
     quota: async () => options.quota?.() ?? { accounts: [] },
     browserTool: options.browserTool ?? (async () => []),
     push: options.push ?? (() => {}),
@@ -473,7 +493,7 @@ async function fakeSession(t: TestContext, replies: Record<string, object> = {},
     projectId: 'p',
     title: '',
     updatedAt: 0,
-    planner: choice,
+    planner: options.planner ?? choice,
     workers: options.workers ?? [],
     workersOff: options.workersOff,
     approval: options.approval ?? 'yolo',
@@ -493,13 +513,749 @@ async function fakeSession(t: TestContext, replies: Record<string, object> = {},
     syncBuiltinESMExports();
     await rm(folder, { recursive: true, force: true, maxRetries: 10 });
   });
-  await session.prompt('Go');
+  if (!options.fresh) await session.prompt('Go');
   const receive = async (frame: object) => {
     emit(frame);
     await settled();
     await settled();
   };
   return { session, sent, receive, folder, spawned, spawnedIn, record, host, exit: () => exit() };
+}
+
+const firstId = '11111111-1111-4111-8111-111111111111';
+const secondId = '22222222-2222-4222-8222-222222222222';
+const privateChoice = { model: isolatedModel(firstId), thinking: '' };
+
+test('an idle switch to an isolated planner sends each new message alone and keeps its replies out of omp when switching back', async t => {
+  const tasks: string[] = [];
+  const { session, sent, spawned, record } = await fakeSession(
+    t,
+    { prompt: { agentInvoked: false } },
+    {
+      workers: [{ model: 'a/one', thinking: '' }],
+      runIsolated: async (_cwd, task, _signal, emit) => {
+        tasks.push(task);
+        emit({ type: 'message_end', message: { role: 'user', content: 'Internal prefix' } });
+        emit({ type: 'message_end', message: { role: 'assistant', content: `Private answer ${tasks.length}`, stopReason: 'stop' } });
+      },
+    },
+  );
+  const original = record.planner;
+  await session.assign(privateChoice, record.workers);
+  assert.deepEqual(tasks, []);
+  for (const task of ['Private first', 'Private second']) {
+    await session.prompt(task);
+    assert.equal(session.status, 'idle');
+  }
+  assert.deepEqual(tasks, ['Private first', 'Private second']);
+  assert.equal(spawned.length, 1);
+  const { agents } = await session.snapshot();
+  assert.equal(agents.length, 1);
+  assert.equal(agents[0]!.meta.model, privateChoice.model);
+  assert.deepEqual(
+    agents[0]!.items.flatMap(item => (item.kind === 'user' || item.kind === 'text' ? [item.text] : [])).filter(value => value !== 'Go'),
+    ['Private first', 'Private answer 1', 'Private second', 'Private answer 2'],
+  );
+  await session.assign(original, record.workers);
+  await session.prompt('Back');
+  assert.deepEqual(
+    sent.filter(command => command.type === 'prompt').map(command => command.message),
+    ['Go', 'Back'],
+  );
+  assert.doesNotMatch(JSON.stringify(sent), /Private|isolated[/]/);
+});
+
+test('an isolated planner rejects unsupported inputs without changing the session or launching another model', async t => {
+  const runIsolated = t.mock.fn(async () => {});
+  const { session, record, spawned } = await fakeSession(t, {}, { fresh: true, planner: privateChoice, runIsolated });
+  const before = structuredClone(record);
+  await assert.rejects(session.prompt('Queued', [], true));
+  await assert.rejects(session.prompt('Picture', [{ mimeType: 'image/png', data: 'AAAA' }]));
+  await assert.rejects(session.prompt('/btw private'));
+  assert.deepEqual(record, before);
+  assert.equal(runIsolated.mock.callCount(), 0);
+  assert.deepEqual(spawned, []);
+});
+
+test('a refused isolated planner run fails visibly without retrying on the regular planner', async t => {
+  const { session, spawned } = await fakeSession(
+    t,
+    {},
+    {
+      fresh: true,
+      planner: privateChoice,
+      runIsolated: async () => {
+        throw new Error('Wrong model');
+      },
+    },
+  );
+  await session.prompt('Private request');
+  assert.equal(session.status, 'failed');
+  assert.match(JSON.stringify(session.agents[0]!.items), /Wrong model/);
+  assert.deepEqual(spawned, []);
+});
+
+test('abort cancels the running isolated planner rather than starting or steering omp', async t => {
+  const started = Promise.withResolvers<AbortSignal>();
+  const { session, spawned } = await fakeSession(
+    t,
+    {},
+    {
+      fresh: true,
+      planner: privateChoice,
+      runIsolated: (_cwd, _task, signal) => {
+        started.resolve(signal);
+        const { promise, reject } = Promise.withResolvers<void>();
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        return promise;
+      },
+    },
+  );
+  await session.prompt('Review');
+  const signal = await started.promise;
+  assert.equal(session.status, 'running');
+  await assert.rejects(session.assign({ model: isolatedModel(secondId), thinking: '' }, []), /finish/);
+  await assert.rejects(session.prompt('Another'));
+  await session.abort();
+  assert.ok(signal.aborted);
+  assert.notEqual(session.status, 'running');
+  assert.deepEqual(spawned, []);
+});
+
+async function isolatedParent(t: TestContext) {
+  const finish = Promise.withResolvers<void>();
+  let delegation: IsolatedDelegation | undefined;
+  let parent!: AbortSignal;
+  const fixture = await fakeSession(
+    t,
+    { prompt: { agentInvoked: false } },
+    {
+      fresh: true,
+      planner: privateChoice,
+      workers: [
+        { model: 'a/one', thinking: '' },
+        { model: isolatedModel(secondId), thinking: '' },
+      ],
+      isolatedIds: () => [firstId, secondId],
+      runIsolated: (_cwd, _task, signal, _emit, _approval, _id, offered, review) => {
+        assert.equal(review, undefined);
+        delegation = offered;
+        parent = signal;
+        signal.addEventListener('abort', () => finish.resolve(), { once: true });
+        return finish.promise;
+      },
+    },
+  );
+  await fixture.session.prompt('Private review');
+  assert.ok(delegation);
+  const { run, limit } = delegation;
+  return { ...fixture, finish, parent, limit, batch: (tasks: string[], child: IsolatedChild) => run(tasks, parent, tasks.join('-'), child) };
+}
+
+test('an isolated planner runs visible same-provider siblings concurrently and gets ordered final replies only', async t => {
+  const { session, sent, spawned, finish, batch, limit } = await isolatedParent(t);
+  assert.equal(limit, 2);
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  const started: string[] = [];
+  const result = batch(['one', 'two'], async (task, signal, emit) => {
+    started.push(task);
+    emit({ type: 'message_end', message: finished });
+    const gate = task === 'one' ? first : second;
+    signal.addEventListener('abort', () => gate.resolve(), { once: true });
+    await gate.promise;
+    emit({ type: 'message_end', message: { role: 'assistant', content: [thinking, { type: 'text', text: `Private ${task}` }], stopReason: 'stop' } });
+  });
+  assert.deepEqual(started, ['one', 'two']);
+  const workers = () => session.agents.slice(1).map(({ meta }) => [meta.kind, meta.model, meta.task, meta.status]);
+  assert.deepEqual(
+    workers(),
+    ['one', 'two'].map(task => ['isolated', privateChoice.model, task, 'running']),
+  );
+  await assert.rejects(batch(['extra', 'overflow'], async () => {}));
+  assert.equal(session.agents.length, 3);
+  second.resolve();
+  first.resolve();
+  assert.deepEqual(
+    await result,
+    ['one', 'two'].map(task => ({ status: 'completed', text: `Private ${task}` })),
+  );
+  assert.deepEqual(
+    workers(),
+    ['one', 'two'].map(task => ['isolated', privateChoice.model, task, 'completed']),
+  );
+  assert.deepEqual(spawned, []);
+  finish.resolve();
+  await finish.promise;
+  await session.assign({ model: '', thinking: '' }, []);
+  await session.prompt('Back');
+  assert.ok(sent.some(command => command.type === 'prompt' && command.message === 'Back'));
+  assert.doesNotMatch(JSON.stringify(sent), /Private|Plan it|Hello/);
+});
+
+test('isolated batches reject revoked access and excess work atomically, counting failed children against the turn', async t => {
+  const { batch, host, session, finish } = await isolatedParent(t);
+  const child = t.mock.fn(async () => {
+    throw new Error('Private diagnostic');
+  });
+  await assert.rejects(batch(['one', 'two', 'three'], child));
+  host.isolatedIds = () => [secondId];
+  await assert.rejects(batch(['revoked'], child));
+  assert.equal(child.mock.callCount(), 0);
+  host.isolatedIds = () => [firstId];
+  for (const tasks of [
+    ['a', 'b'],
+    ['c', 'd'],
+  ]) {
+    assert.deepEqual(
+      await batch(tasks, child),
+      tasks.map(() => ({ status: 'failed', text: '' })),
+    );
+  }
+  await assert.rejects(batch(['e', 'f'], child));
+  assert.equal(child.mock.callCount(), 4);
+  await batch(['last'], child);
+  await assert.rejects(batch(['extra'], child));
+  assert.equal(child.mock.callCount(), 5);
+  assert.equal(session.agents.length, 6);
+  assert.doesNotMatch(JSON.stringify(session.agents), /Private diagnostic/);
+  finish.resolve();
+  await finish.promise;
+  await assert.rejects(batch(['stale'], child));
+});
+
+test('stopping one isolated sibling leaves the other running until the planner stops', async t => {
+  const { session, parent, batch } = await isolatedParent(t);
+  const signals: AbortSignal[] = [];
+  const result = batch(['left', 'right'], async (_task, signal) => {
+    signals.push(signal);
+    const stopped = Promise.withResolvers<void>();
+    signal.addEventListener('abort', () => stopped.resolve(), { once: true });
+    await stopped.promise;
+  });
+  assert.equal(signals.length, 2);
+  await session.stopWorker(session.agents[1]!.meta.id);
+  assert.deepEqual(
+    signals.map(signal => signal.aborted),
+    [true, false],
+  );
+  assert.equal(parent.aborted, false);
+  await session.abort();
+  assert.ok(parent.aborted && signals[1]!.aborted);
+  assert.deepEqual(
+    await result,
+    signals.map(() => ({ status: 'aborted', text: '' })),
+  );
+});
+
+test('No workers keeps the isolated planner available without a delegation callback', async t => {
+  const runIsolated = t.mock.fn<NonNullable<SessionHost['runIsolated']>>(async () => {});
+  await fakeSession(t, {}, { planner: privateChoice, workersOff: true, runIsolated });
+  assert.equal(runIsolated.mock.callCount(), 1);
+  assert.equal(runIsolated.mock.calls[0]!.arguments[6], undefined);
+});
+
+test('Isolated-only workers replace native delegation with a private one-shot tool and reject stale calls', async t => {
+  const tasks: string[] = [];
+  const { session, sent, spawned, receive, record } = await fakeSession(
+    t,
+    {},
+    {
+      workers: [privateChoice],
+      runIsolated: async (_cwd, task, _signal, emit, _approval, _id, delegation) => {
+        assert.equal(delegation, undefined);
+        tasks.push(task);
+        emit({ type: 'message_end', message: { role: 'assistant', content: 'Private answer', stopReason: 'stop' } });
+      },
+    },
+  );
+  const args = spawned[0]!;
+  const overlay = overlayOf(args);
+  assert.equal(overlay.task.maxRecursionDepth, 0);
+  assert.doesNotMatch(JSON.stringify(overlay), /isolated[/]/);
+  const prompt = readFileSync(args[args.indexOf('--append-system-prompt') + 1]!, 'utf8');
+  assert.match(prompt, /isolated_worker/);
+  assert.doesNotMatch(prompt, /Start the team/);
+  const tool = sent.find(command => command.type === 'set_host_tools')?.tools?.find(entry => entry.name === 'isolated_worker') as unknown as
+    { parameters: { properties: Record<string, unknown> } } | undefined;
+  assert.ok(tool);
+  assert.ok('providerIndex' in tool.parameters.properties);
+  assert.ok(!('index' in tool.parameters.properties));
+  const call = async (id: string) => {
+    await receive({ type: 'host_tool_call', id, toolCallId: id, toolName: 'isolated_worker', arguments: { task: 'Review' } });
+    const response = sent.find(command => command.type === 'host_tool_result' && command.id === id);
+    assert.ok(response);
+    return response;
+  };
+  assert.equal((await call('selected')).isError, false);
+  const [main, worker] = (await session.snapshot()).agents;
+  assert.equal(worker!.meta.kind, 'isolated');
+  assert.equal(worker!.meta.status, 'completed');
+  assert.ok(worker!.items.some(item => item.kind === 'text' && item.text === 'Private answer'));
+  assert.doesNotMatch(JSON.stringify([main, sent]), /Private answer/);
+  // An already registered tool is not permission to start a worker after deselection.
+  record.workers = [];
+  assert.equal((await call('stale')).isError, true);
+  assert.deepEqual(tasks, ['Review']);
+});
+
+test('isolated planners switch independently and lose access on project reassignment', async t => {
+  const calls: string[] = [];
+  const { session, host, spawned } = await fakeSession(
+    t,
+    {},
+    {
+      fresh: true,
+      planner: privateChoice,
+      isolatedIds: () => [firstId, secondId],
+      runIsolated: async (_cwd, _task, _signal, _emit, _approval, id) => {
+        calls.push(id);
+      },
+    },
+  );
+  await session.prompt('First');
+  await session.assign({ model: isolatedModel(secondId), thinking: '' }, []);
+  await session.prompt('Second');
+  host.isolatedIds = () => [firstId];
+  await assert.rejects(session.prompt('Revoked'));
+  await session.assign({ model: '', thinking: '' }, []);
+  assert.deepEqual(calls, [firstId, secondId]);
+  assert.deepEqual(spawned, []);
+});
+
+const isolatedCall = (id: string, task = 'Inspect') => ({ type: 'host_tool_call', id, toolCallId: id, toolName: 'isolated_worker', arguments: { task } });
+
+test('a busy native planner accepts an isolated worker selection only for the next launch', async t => {
+  const calls: string[] = [];
+  const { session, record, spawned, receive, sent, host } = await fakeSession(
+    t,
+    {},
+    {
+      runIsolated: async (_cwd, _task, _signal, _emit, _approval, provider) => {
+        calls.push(provider);
+      },
+    },
+  );
+  await assert.rejects(session.assign(privateChoice, []), /finish/);
+  host.isolatedIds = () => [];
+  await assert.rejects(session.assign(record.planner, [privateChoice]), /unavailable/);
+  host.isolatedIds = () => [firstId];
+  await session.assign(record.planner, [privateChoice]);
+  assert.deepEqual(record.workers, [privateChoice]);
+  await receive(isolatedCall('stale'));
+  assert.equal(sent.find(command => command.id === 'stale')?.isError, true);
+  assert.deepEqual(calls, []);
+  await receive({ type: 'session_settled' });
+  await session.prompt('Next');
+  assert.equal(spawned.length, 2);
+  await receive(isolatedCall('current'));
+  assert.deepEqual(calls, [firstId]);
+});
+
+test('a secret in an isolated host task is rejected before creating a worker or echoing the task', async t => {
+  const runIsolated = t.mock.fn(async () => {});
+  const { session, sent, receive } = await fakeSession(t, {}, { workers: [privateChoice], runIsolated });
+  await receive(isolatedCall('blocked', 'Authorization: Bearer invented_private_value_1234567890'));
+  const result = sent.find(command => command.id === 'blocked');
+  assert.equal(result?.isError, true);
+  assert.match(JSON.stringify(result?.result), /secret/i);
+  assert.equal(runIsolated.mock.callCount(), 0);
+  assert.equal(session.agents.length, 1);
+  assert.doesNotMatch(JSON.stringify([sent, await session.snapshot()]), /invented_private_value/);
+});
+
+test('isolated change reviews are local and single-use even when normal questions are skipped', async t => {
+  const proposal = { path: 'example.txt', before: null, after: 'Private proposal' };
+  const decisions: boolean[] = [];
+  const { session, sent, receive, record } = await fakeSession(
+    t,
+    {},
+    {
+      workers: [privateChoice],
+      runIsolated: async (_cwd, _task, signal, _emit, _approval, _id, _delegation, review) => {
+        decisions.push(await review!(proposal, signal));
+      },
+    },
+  );
+  for (const [index, answer] of [{ confirmed: true }, { confirmed: false }, { cancelled: true }, { confirmed: 'yes' }].entries()) {
+    await receive(isolatedCall(`call${index}`));
+    const request = session.requests[0]!;
+    assert.deepEqual(request.isolatedChange, proposal);
+    assert.equal(request.approval, true);
+    await receive({ type: 'extension_ui_request', id: 'cancel', method: 'cancel', targetId: request.id });
+    await receive({ type: 'extension_ui_request', id: request.id, method: 'confirm', isolatedChange: proposal });
+    assert.deepEqual(session.requests, [request]);
+    session.answer(request.id, answer as { confirmed: boolean });
+    session.answer(request.id, { confirmed: true });
+    await settled();
+    assert.deepEqual(session.requests, []);
+    assert.ok(!JSON.stringify(sent).includes(request.id));
+  }
+  assert.deepEqual(decisions, [true, false, false, false]);
+  assert.doesNotMatch(JSON.stringify([sent, record, session.agents]), /Private proposal/);
+  await receive({ type: 'extension_ui_request', id: 'normal', method: 'confirm', isolatedChange: proposal });
+  assert.equal(session.requests[0]!.isolatedChange, undefined);
+  session.answer('normal', { confirmed: true });
+  assert.ok(sent.some(command => command.type === 'extension_ui_response' && command.id === 'normal'));
+});
+
+test('changing the worker selection preserves a pending review, but session shutdown rejects it', async t => {
+  const result = Promise.withResolvers<boolean>();
+  const { session, receive, record } = await fakeSession(
+    t,
+    {},
+    {
+      workers: [privateChoice],
+      runIsolated: async (_cwd, _task, signal, _emit, _approval, _id, _delegation, review) => {
+        result.resolve(await review!({ path: 'example', before: null, after: 'new' }, signal));
+      },
+    },
+  );
+  await receive(isolatedCall('pending'));
+  const request = session.requests[0]!;
+  await session.assign(record.planner, []);
+  assert.deepEqual(session.requests, [request]);
+  await session.stop();
+  assert.equal(await result.promise, false);
+  assert.deepEqual(session.requests, []);
+});
+
+test('isolated reviews close on cancellation, worker stop, or planner exit, ignoring late approvals', async t => {
+  const decisions: boolean[] = [];
+  let pending!: AbortController;
+  const { session, sent, receive, exit } = await fakeSession(
+    t,
+    {},
+    {
+      workers: [privateChoice],
+      runIsolated: async (_cwd, _task, _signal, _emit, _approval, _id, _delegation, review) => {
+        pending = new AbortController();
+        decisions.push(await review!({ path: 'a', before: 'old', after: 'new' }, pending.signal));
+      },
+    },
+  );
+  for (const id of ['cancel', 'stop', 'withdraw', 'exit']) {
+    await receive(isolatedCall(id));
+    const request = session.requests[0]!;
+    if (id === 'cancel') await receive({ type: 'host_tool_cancel', targetId: id });
+    else if (id === 'stop') await session.stopWorker(session.agents.at(-1)!.meta.id);
+    else if (id === 'withdraw') pending.abort();
+    else exit();
+    session.answer(request.id, { confirmed: true });
+    await settled();
+    assert.deepEqual(session.requests, []);
+    assert.ok(!JSON.stringify(sent).includes(request.id));
+  }
+  assert.deepEqual(decisions, [false, false, false, false]);
+});
+
+test('mixed teams route only valid provider indexes to the corresponding isolated workers', async t => {
+  const calls: string[] = [];
+  const workers = [privateChoice, { model: 'a/one', thinking: '' }, { model: isolatedModel(secondId), thinking: '' }];
+  const { session, spawned, sent, receive, host } = await fakeSession(
+    t,
+    {},
+    {
+      workers,
+      isolatedIds: () => [secondId, firstId],
+      runIsolated: async (_cwd, _task, _signal, _emit, _approval, id) => {
+        calls.push(id);
+      },
+    },
+  );
+  for (const [n, providerIndex] of [undefined, '1', 0, 1.5, 3, 2, 1].entries()) {
+    const id = `call${n}`;
+    await receive({ type: 'host_tool_call', id, toolCallId: id, toolName: 'isolated_worker', arguments: { task: 'Inspect', providerIndex } });
+    const result = sent.find(command => command.type === 'host_tool_result' && command.id === id);
+    assert.equal(result?.isError, providerIndex !== 2 && providerIndex !== 1);
+    if (result?.isError) assert.match(JSON.stringify(result.result), /Select a valid isolated provider using providerIndex\./);
+  }
+  await receive({ type: 'host_tool_call', id: 'old-selector', toolCallId: 'old-selector', toolName: 'isolated_worker', arguments: { task: 'Inspect', index: 1 } });
+  assert.match(JSON.stringify(sent.find(command => command.id === 'old-selector')?.result), /Select a valid isolated provider using providerIndex\./);
+  host.isolatedIds = () => [firstId];
+  await receive({ type: 'host_tool_call', id: 'revoked', toolCallId: 'revoked', toolName: 'isolated_worker', arguments: { task: 'Inspect', providerIndex: 2 } });
+  assert.match(JSON.stringify(sent.find(command => command.id === 'revoked')?.result), /Isolated provider unavailable for this project\./);
+  const notices = JSON.stringify((await session.snapshot()).agents[0]?.items);
+  assert.equal(notices.match(/Select a valid isolated provider using providerIndex\./g)?.length, 1);
+  assert.match(notices, /Isolated provider unavailable for this project\./);
+  assert.deepEqual(calls, [secondId, firstId]);
+  assert.deepEqual(
+    (await session.snapshot()).agents.slice(1).map(({ meta }) => meta.model),
+    [isolatedModel(secondId), isolatedModel(firstId)],
+  );
+  const native = JSON.stringify([overlayOf(spawned[0]!), readFileSync(spawned[0]![spawned[0]!.indexOf('--append-system-prompt') + 1]!, 'utf8'), sent]);
+  for (const id of calls) assert.ok(!native.includes(id));
+});
+
+test('one isolated provider handles five concurrent legacy assignments and enforces both caps', async t => {
+  const release = Promise.withResolvers<void>();
+  const calls: { task: string; provider: string }[] = [];
+  const { session, sent, receive } = await fakeSession(
+    t,
+    {},
+    {
+      workers: [privateChoice],
+      settings: { maxWorkers: 5 } as SessionHost['settings'],
+      runIsolated: async (_cwd, task, signal, _emit, _approval, provider) => {
+        calls.push({ task, provider });
+        signal.addEventListener('abort', () => release.resolve(), { once: true });
+        await release.promise;
+      },
+    },
+  );
+  for (let index = 1; index <= 5; index++) {
+    await receive({ type: 'host_tool_call', id: `legacy${index}`, toolCallId: `legacy${index}`, toolName: 'isolated_worker', arguments: { task: `Assignment ${index}`, index } });
+  }
+  assert.deepEqual(
+    calls,
+    Array.from({ length: 5 }, (_, index) => ({ task: `Assignment ${index + 1}`, provider: firstId })),
+  );
+  await receive(isolatedCall('sixth', 'Assignment 6'));
+  assert.match(JSON.stringify(sent.find(command => command.id === 'sixth')?.result), /Isolated worker concurrency limit reached\./);
+  release.resolve();
+  await settled();
+  await settled();
+  for (let index = 1; index <= 5; index++) {
+    assert.equal(sent.find(command => command.id === `legacy${index}`)?.isError, false);
+  }
+  await receive(isolatedCall('turn-cap', 'Assignment 7'));
+  assert.match(JSON.stringify(sent.find(command => command.id === 'turn-cap')?.result), /Isolated worker turn limit reached\./);
+  assert.equal(calls.length, 5);
+  assert.match(JSON.stringify((await session.snapshot()).agents[0]?.items), /Isolated worker (concurrency|turn) limit reached\./);
+});
+
+test('a single provider accepts omitted or repeated provider indexes within the configured concurrency cap', async t => {
+  const release = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const { sent, receive } = await fakeSession(
+    t,
+    {},
+    {
+      workers: [privateChoice],
+      settings: { maxWorkers: 2 } as SessionHost['settings'],
+      runIsolated: async (_cwd, task, signal) => {
+        calls.push(task);
+        signal.addEventListener('abort', () => release.resolve(), { once: true });
+        await release.promise;
+      },
+    },
+  );
+  for (const [number, providerIndex] of [0, 6, 1.5, '1'].entries()) {
+    const id = `invalid${number}`;
+    await receive({ type: 'host_tool_call', id, toolCallId: id, toolName: 'isolated_worker', arguments: { task: 'Correctable assignment', providerIndex } });
+    assert.match(JSON.stringify(sent.find(command => command.id === id)?.result), /Select a valid isolated provider using providerIndex\./);
+  }
+  await receive(isolatedCall('omitted', 'First assignment'));
+  await receive(isolatedCall('duplicate', '  First assignment  '));
+  assert.match(JSON.stringify(sent.find(command => command.id === 'duplicate')?.result), /This isolated task is already running\./);
+  await receive({ type: 'host_tool_call', id: 'selected', toolCallId: 'selected', toolName: 'isolated_worker', arguments: { task: 'Second assignment', providerIndex: 5 } });
+  await receive(isolatedCall('duplicate-at-cap', ' First assignment '));
+  assert.match(JSON.stringify(sent.find(command => command.id === 'duplicate-at-cap')?.result), /This isolated task is already running\./);
+  await receive({ type: 'host_tool_call', id: 'capped', toolCallId: 'capped', toolName: 'isolated_worker', arguments: { task: 'Third assignment', providerIndex: 5 } });
+  assert.deepEqual(calls, ['First assignment', 'Second assignment']);
+  assert.match(JSON.stringify(sent.find(command => command.id === 'capped')?.result), /Isolated worker concurrency limit reached\./);
+  release.resolve();
+  await settled();
+  await settled();
+  assert.equal(sent.find(command => command.id === 'omitted')?.isError, false);
+  assert.equal(sent.find(command => command.id === 'selected')?.isError, false);
+  await receive({ type: 'host_tool_call', id: 'corrected', toolCallId: 'corrected', toolName: 'isolated_worker', arguments: { task: 'Correctable assignment', providerIndex: 1 } });
+  assert.equal(sent.find(command => command.id === 'corrected')?.isError, false);
+});
+
+test('failed isolated tasks are sanitized and cannot be retried until the next user turn', async t => {
+  const calls: string[] = [];
+  const { session, sent, receive } = await fakeSession(
+    t,
+    {},
+    {
+      workers: [privateChoice],
+      runIsolated: async (_cwd, task) => {
+        calls.push(task);
+        if (calls.length === 1) throw new Error('invented private stderr and provider output');
+      },
+    },
+  );
+  await receive(isolatedCall('failure', '  Review example  '));
+  assert.match(JSON.stringify(sent.find(command => command.id === 'failure')?.result), /Isolated worker did not complete\./);
+  await receive(isolatedCall('retry', 'Review example'));
+  assert.match(JSON.stringify(sent.find(command => command.id === 'retry')?.result), /This isolated task already failed in this turn\./);
+  await receive(isolatedCall('different', 'Inspect another example'));
+  assert.equal(sent.find(command => command.id === 'different')?.isError, false);
+  assert.equal(calls.length, 2);
+  const notice = JSON.stringify((await session.snapshot()).agents[0]?.items);
+  assert.match(notice, /This isolated task already failed in this turn\./);
+  assert.doesNotMatch(JSON.stringify([sent, notice]), /invented private stderr and provider output|Review example/);
+  await receive({ type: 'session_settled' });
+  await session.prompt('Next turn');
+  await receive(isolatedCall('next-turn', 'Review example'));
+  assert.equal(sent.find(command => command.id === 'next-turn')?.isError, false);
+  assert.equal(calls.length, 3);
+});
+
+test('a failed task may be corrected by selecting a different isolated provider', async t => {
+  const calls: string[] = [];
+  const { sent, receive } = await fakeSession(
+    t,
+    {},
+    {
+      workers: [privateChoice, { model: isolatedModel(secondId), thinking: '' }],
+      isolatedIds: () => [firstId, secondId],
+      runIsolated: async (_cwd, _task, _signal, _emit, _approval, provider) => {
+        calls.push(provider);
+        if (provider === firstId) throw new Error('private provider output');
+      },
+    },
+  );
+  for (const [id, providerIndex] of [
+    ['failed', 1],
+    ['other-provider', 2],
+    ['retry', 1],
+  ] as const) {
+    await receive({ type: 'host_tool_call', id, toolCallId: id, toolName: 'isolated_worker', arguments: { task: 'Review example', providerIndex } });
+  }
+  assert.equal(sent.find(command => command.id === 'failed')?.isError, true);
+  assert.equal(sent.find(command => command.id === 'other-provider')?.isError, false);
+  assert.match(JSON.stringify(sent.find(command => command.id === 'retry')?.result), /This isolated task already failed in this turn\./);
+  assert.deepEqual(calls, [firstId, secondId]);
+});
+
+test('/isolated requires a unique choice or an explicitly approved provider, never a native fallback', async t => {
+  const calls: string[] = [];
+  const { session, spawned, host } = await fakeSession(
+    t,
+    {},
+    {
+      fresh: true,
+      isolatedIds: () => [firstId, secondId],
+      runIsolated: async (_cwd, task, _signal, _emit, _approval, id) => {
+        calls.push(`${id} ${task}`);
+      },
+    },
+  );
+  for (const suffix of ['', ':', ':invalid', ':33333333-3333-4333-8333-333333333333']) await assert.rejects(session.prompt(`/isolated${suffix} Review`));
+  await session.prompt(`/isolated:${secondId} Explicit`);
+  await session.assign({ model: '', thinking: '' }, [privateChoice]);
+  await session.prompt('/isolated Selected');
+  host.isolatedIds = () => [secondId];
+  await assert.rejects(session.prompt('/isolated Revoked'));
+  await session.assign({ model: '', thinking: '' }, []);
+  assert.deepEqual(calls, [`${secondId} Explicit`, `${firstId} Selected`]);
+  assert.deepEqual(spawned, []);
+});
+
+test('mixed teams grant native tasks only the regular worker models', async t => {
+  const workers = [{ model: 'a/one', thinking: '' }, privateChoice, { model: 'b/two', thinking: 'high' }];
+  const { spawned, sent } = await fakeSession(t, {}, { workers });
+  const args = spawned[0]!;
+  const overlay = overlayOf(args);
+  assert.equal(overlay.task.maxRecursionDepth, 1);
+  assert.deepEqual(overlay.task.perCallModelAllow, ['a/one', 'b/two']);
+  assert.deepEqual(Object.values(overlay.modelRoles), ['a/one', 'b/two:high']);
+  assert.doesNotMatch(JSON.stringify(overlay), /isolated[/]/);
+  const prompt = readFileSync(args[args.indexOf('--append-system-prompt') + 1]!, 'utf8');
+  assert.match(prompt, /isolated_worker/);
+  assert.match(prompt, /`task`/);
+  assert.ok(sent.find(command => command.type === 'set_host_tools')?.tools?.some(tool => tool.name === 'isolated_worker'));
+});
+
+test('/isolated keeps the task and answer in a one-shot worker, not the planner', async t => {
+  const calls: unknown[] = [];
+  const { session, sent, receive, folder } = await fakeSession(
+    t,
+    {},
+    {
+      approval: 'always-ask',
+      runIsolated: async (cwd, task, _signal, emit, approval, _id, _delegation, review) => {
+        calls.push({ cwd, task, approval, review });
+        emit({ type: 'message_end', message: { role: 'assistant', content: 'Private answer', stopReason: 'stop' } });
+      },
+    },
+  );
+  await assert.rejects(session.prompt('/isolated Private busy task'));
+  await receive({ type: 'prompt_result', status: 'completed', sessionSettled: true });
+  await receive({ type: 'session_settled' });
+  await session.prompt('/isolated Private task');
+  await settled();
+  const [main, worker] = (await session.snapshot()).agents;
+  assert.equal(worker!.meta.kind, 'isolated');
+  assert.equal(worker!.meta.status, 'completed');
+  assert.ok(worker!.items.some(item => item.kind === 'text' && item.text === 'Private answer'));
+  await assert.rejects(session.messageWorker(worker!.meta.id, 'Private follow-up'));
+  assert.deepEqual(calls, [{ cwd: folder, task: 'Private task', approval: 'always-ask', review: undefined }]);
+  assert.doesNotMatch(JSON.stringify([main, sent]), /Private/);
+  await session.removeWorker(worker!.meta.id);
+  assert.deepEqual((await session.snapshot()).removed, [worker!.meta.id]);
+});
+
+test('stopping an isolated worker cancels its run without starting a planner', async t => {
+  const started = Promise.withResolvers<AbortSignal>();
+  const { session, spawned } = await fakeSession(
+    t,
+    {},
+    {
+      fresh: true,
+      runIsolated: (_cwd, _task, signal, _emit, _approval, _id, delegation) => {
+        started.resolve(signal);
+        assert.equal(delegation, undefined);
+        const { promise, reject } = Promise.withResolvers<void>();
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        return promise;
+      },
+    },
+  );
+  await session.prompt('/isolated review');
+  const signal = await started.promise;
+  const worker = async () => (await session.snapshot()).agents[1]!.meta;
+  assert.equal((await worker()).status, 'running');
+  await assert.rejects(session.prompt('/isolated another task'));
+  await session.stopWorker((await worker()).id);
+  await settled();
+  assert.ok(signal.aborted);
+  assert.equal((await worker()).status, 'aborted');
+  assert.deepEqual(spawned, []);
+});
+
+test('Isolated failures are visible in the worker and never retried with the planner', async t => {
+  const { session, spawned } = await fakeSession(
+    t,
+    {},
+    {
+      fresh: true,
+      runIsolated: async () => {
+        throw new Error('Private failure');
+      },
+    },
+  );
+  await session.prompt('/isolated Private task');
+  await settled();
+  const [main, worker] = (await session.snapshot()).agents;
+  assert.equal(worker!.meta.status, 'failed');
+  assert.match(JSON.stringify(worker!.items), /Private failure/);
+  assert.doesNotMatch(JSON.stringify(main), /Private/);
+  assert.deepEqual(spawned, []);
+});
+
+for (const mode of ['workers off', 'isolated', 'network sandbox', 'invalid input']) {
+  test(`/isolated refuses ${mode} without dispatch or planner fallback`, async t => {
+    if (mode === 'network sandbox') {
+      const previous = process.env.ARKRIDE_NETWORK_SANDBOX;
+      process.env.ARKRIDE_NETWORK_SANDBOX = '1';
+      t.after(() => {
+        if (previous === undefined) delete process.env.ARKRIDE_NETWORK_SANDBOX;
+        else process.env.ARKRIDE_NETWORK_SANDBOX = previous;
+      });
+    }
+    const runIsolated = t.mock.fn(async () => {});
+    const { session, spawned } = await fakeSession(t, {}, { fresh: true, workersOff: mode === 'workers off', isolated: mode === 'isolated', runIsolated });
+    if (mode === 'invalid input') {
+      await assert.rejects(session.prompt('/isolated   '));
+      await assert.rejects(session.prompt('/isolated review', [], true));
+      await assert.rejects(session.prompt('/isolated review', [{ mimeType: 'image/png', data: 'AAAA' }]));
+    } else await assert.rejects(session.prompt('/isolated review'));
+    assert.equal(runIsolated.mock.callCount(), 0);
+    assert.deepEqual(spawned, []);
+  });
 }
 
 const overflow = {
@@ -536,6 +1292,89 @@ for (const [before, after] of [
     assert.equal(session.record.completedAt, session.record.updatedAt);
   });
 }
+
+const fullStats = { cost: 0, tokens: { input: 0, output: 0, cacheWrite: 0 }, contextUsage: { percent: 98, contextWindow: 65536 } };
+const compactStats = { ...fullStats, contextUsage: { percent: 40, contextWindow: 65536 } };
+const compacted = { summary: 'Work so far', tokensBefore: 64454, firstKeptEntryId: 'turn' };
+
+const invalidHandoff = 'Handoff generation produced an invalid document';
+const providerOverflow =
+  '400 maximum context length is 65536 tokens; prompt (66896 tokens) + max tokens (1024) exceeds the context; requests are never truncated (type=invalid_request_error code=context_length_exceeded)';
+
+for (const [reason, explicit, handoffError, promptError] of [
+  ['oversized', false, oversizedHandoff, oversizedHandoff],
+  ['oversized', true, oversizedHandoff, overflow.error.message],
+  ['invalid', false, invalidHandoff, `Handoff failed: ${invalidHandoff}`],
+  ['invalid', true, invalidHandoff, providerOverflow],
+] as const) {
+  test(`an ${reason} ${explicit ? 'explicit' : 'automatic'} handoff compacts once without replay`, async t => {
+    const replies: Record<string, object> = {
+      get_session_stats: explicit && reason === 'oversized' ? { ...fullStats, contextUsage: undefined } : fullStats,
+      handoff: ({ id }: { id: string }) => [{ type: 'response', id, success: false, error: handoffError }],
+      compact: ({ id }: { id: string }) => {
+        replies.get_session_stats = compactStats;
+        return [{ type: 'session_settled' }, { type: 'response', id, success: true, data: compacted }];
+      },
+    };
+    const { receive, sent, session } = await fakeSession(t, replies);
+    replies.prompt = { agentInvoked: false };
+    const failure = { ...overflow, error: { message: promptError } };
+    await receive({ ...failure, sessionSettled: false });
+    await receive({ type: 'session_settled' });
+    assert.equal(session.status, 'running');
+    const compactIndex = sent.findIndex(c => c.type === 'compact');
+    const resumeIndex = sent.findIndex(c => c.type === 'resume');
+    assert.ok(sent.some((c, index) => index > compactIndex && index < resumeIndex && c.type === 'get_session_stats'));
+    await receive({ type: 'agent_start' });
+    await receive(failure);
+    const commands = sent.filter(c => ['prompt', 'handoff', 'compact', 'resume'].includes(c.type)).map(c => c.message ?? c.type);
+    assert.deepEqual(commands, ['Go', '/shake', '/shake thinking', ...(explicit ? ['handoff'] : []), 'compact', 'resume']);
+    assert.equal(session.status, 'failed');
+    assert.equal(session.record.completedAt, null);
+  });
+}
+
+for (const [reason, result, stats] of [
+  ['an empty result', {}, compactStats],
+  ['a rejected request', null, compactStats],
+  ['unchanged usage', compacted, fullStats],
+  ['unknown usage', compacted, { ...fullStats, contextUsage: undefined }],
+  ['an unknown window', compacted, { ...fullStats, contextUsage: { contextWindow: 0, percent: 0 } }],
+] as const) {
+  test(`an oversized handoff stops after compaction with ${reason}`, async t => {
+    const replies: Record<string, object> = {
+      get_session_stats: fullStats,
+      compact: ({ id }: { id: string }) => {
+        replies.get_session_stats = stats;
+        return [result ? { type: 'response', id, success: true, data: result } : { type: 'response', id, success: false, error: oversizedHandoff }];
+      },
+    };
+    const { receive, sent, session } = await fakeSession(t, replies);
+    replies.prompt = { agentInvoked: false };
+    await receive({ ...overflow, error: { message: oversizedHandoff } });
+    const commands = sent.filter(c => ['handoff', 'compact', 'resume'].includes(c.type)).map(c => c.type);
+    assert.deepEqual(commands, ['compact']);
+    assert.equal(session.status, 'failed');
+    assert.equal(session.record.completedAt, null);
+  });
+}
+
+test('stopping during compaction prevents a late resume', async t => {
+  const replies: Record<string, object> = { get_session_stats: fullStats, compact: () => [] };
+  const { receive, sent, session } = await fakeSession(t, replies);
+  replies.prompt = { agentInvoked: false };
+  await receive({ ...overflow, error: { message: oversizedHandoff } });
+  const compact = sent.find(c => c.type === 'compact')!;
+  await session.abort();
+  replies.get_session_stats = compactStats;
+  await receive({ type: 'response', id: compact.id, success: true, data: compacted });
+  assert.equal(
+    sent.some(c => c.type === 'resume'),
+    false,
+  );
+  assert.equal(session.status, 'idle');
+  assert.equal(session.record.completedAt, null);
+});
 
 test('a context overflow hands off and resumes once without replaying the prompt', async t => {
   const replies: Record<string, object> = {};
@@ -585,10 +1424,10 @@ test('stopping during a handoff prevents a late resume', async t => {
   assert.equal(session.status, 'idle');
 });
 
-test('a failed handoff never resumes the overflowing context', async t => {
+test('an unrelated handoff failure never compacts or resumes the overflowing context', async t => {
   const replies: Record<string, object> = {
     get_session_stats: { cost: 0, tokens: { input: 0, output: 0, cacheWrite: 0 } },
-    handoff: ({ id }: { id: string }) => [{ type: 'response', id, success: false, error: oversizedHandoff }],
+    handoff: ({ id }: { id: string }) => [{ type: 'response', id, success: false, error: 'Service unavailable' }],
   };
   const { receive, sent, session } = await fakeSession(t, replies);
   replies.prompt = { agentInvoked: false };
@@ -603,7 +1442,7 @@ test('a failed handoff never resumes the overflowing context', async t => {
     true,
   );
   assert.equal(
-    sent.some(c => c.type === 'resume'),
+    sent.some(c => c.type === 'compact' || c.type === 'resume'),
     false,
   );
   assert.equal(session.status, 'failed');
@@ -617,6 +1456,21 @@ test('a successful answer records completion when the session settles back to id
   await receive({ type: 'session_settled' });
   assert.equal(session.status, 'idle');
   assert.equal(session.record.completedAt, session.record.updatedAt);
+});
+
+test('a completed reply keeps its screenshot from the isolated copy without opening the session', async t => {
+  const { session, receive, folder, record } = await fakeSession(t, {}, { project: 'original' });
+  await writeFile(join(folder, 'result.png'), 'before');
+  await writeFile(join(folder, 'example.png'), 'example');
+  const content = '![Result](result.png)\n\n`![Example](example.png)`';
+  await receive({ type: 'message_end', message: { role: 'assistant', content, stopReason: 'stop' } });
+  await receive({ type: 'session_settled' });
+  const saved = (path: string) => readSessionImage(folder, record.id, path, join(folder, 'missing'), replyKey(content));
+  assert.equal(await saved('result.png'), 'data:image/png;base64,YmVmb3Jl');
+  await rm(join(folder, 'result.png'));
+  assert.equal(await saved('result.png'), 'data:image/png;base64,YmVmb3Jl');
+  await assert.rejects(saved('example.png'), { code: 'ENOENT' });
+  assert.equal(session.status, 'idle');
 });
 
 test('only a settled orchestrator answer announces completion, not the last worker or a repeated settlement', async t => {
